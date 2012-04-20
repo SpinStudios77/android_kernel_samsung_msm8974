@@ -43,6 +43,7 @@ config ARM
 	select HAVE_BPF_JIT
 	select HAVE_CBPF_JIT if !CPU_ENDIAN_BE32
 	select HAVE_EBPF_JIT if !CPU_ENDIAN_BE32
+	select GENERIC_SMP_IDLE_THREAD
 	help
 	  The ARM series is a line of low-power-consumption RISC chip designs
 	  licensed by ARM Ltd and targeted at embedded applications and
