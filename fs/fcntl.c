@@ -72,7 +72,7 @@ SYSCALL_DEFINE3(dup3, unsigned int, oldfd, unsigned int, newfd, int, flags)
 #ifdef CONFIG_SEC_FILE_LEAK_DEBUG
 		sec_debug_EMFILE_error_proc((unsigned long)files);
 #endif
-		return -EMFILE;
+		return -EBADF;
 	}
 
 	spin_lock(&files->file_lock);
