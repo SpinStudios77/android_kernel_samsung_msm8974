@@ -739,12 +739,12 @@ GetNetNamespace(PvtcpState *state)
    if (pid) {
       tsk = pid_task(pid, PIDTYPE_PID);
       if (tsk) {
-         rcu_read_lock();
-         nsproxy = task_nsproxy(tsk);
+         task_lock(tsk);
+         nsproxy = tsk->nsproxy;
          if (nsproxy && nsproxy->net_ns) {
             ns = maybe_get_net(nsproxy->net_ns);
          }
-         rcu_read_unlock();
+         task_unlock(tsk);
       }
       put_pid(pid);
    }
