@@ -58,6 +58,8 @@ static int prune_super(struct shrinker *shrink, struct shrink_control *sc)
 	struct super_block *sb;
 	int	fs_objects = 0;
 	int	total_objects;
+	int	dentries;
+	int	inodes;
 
 	sb = container_of(shrink, struct super_block, s_shrink);
 
@@ -68,8 +70,24 @@ static int prune_super(struct shrinker *shrink, struct shrink_control *sc)
 	if (sc->nr_to_scan && !(sc->gfp_mask & __GFP_FS))
 		return -1;
 
+	/*
+	 * Don't call grab_super_passive if we are only asked for the
+	 * number of objects, as it is a potential scalability
+	 * bottleneck. The counts could get updated between the two calls
+	 * anyway. shrinker_rwsem is held, which ensures the safety of
+	 * the call to s_op->nr_cached_objects().
+	 */
+	if (!sc->nr_to_scan) {
+		if (sb->s_op && sb->s_op->nr_cached_objects)
+			fs_objects = sb->s_op->nr_cached_objects(sb);
+
+		total_objects = sb->s_nr_dentry_unused +
+				sb->s_nr_inodes_unused + fs_objects + 1;
+		return (total_objects / 100) * sysctl_vfs_cache_pressure;
+	}
+
 	if (!grab_super_passive(sb))
-		return !sc->nr_to_scan ? 0 : -1;
+		return -1;
 
 	if (sb->s_op && sb->s_op->nr_cached_objects)
 		fs_objects = sb->s_op->nr_cached_objects(sb);
@@ -79,32 +97,24 @@ static int prune_super(struct shrinker *shrink, struct shrink_control *sc)
 	if (!total_objects)
 		total_objects = 1;
 
-	if (sc->nr_to_scan) {
-		int	dentries;
-		int	inodes;
+	/* proportion the scan between the caches */
+	dentries = (sc->nr_to_scan * sb->s_nr_dentry_unused) / total_objects;
+	inodes = (sc->nr_to_scan * sb->s_nr_inodes_unused) / total_objects;
+	if (fs_objects)
+		fs_objects = (sc->nr_to_scan * fs_objects) / total_objects;
+	/*
+	 * prune the dcache first as the icache is pinned by it, then
+	 * prune the icache, followed by the filesystem specific caches
+	 */
+	prune_dcache_sb(sb, dentries);
+	prune_icache_sb(sb, inodes);
 
-		/* proportion the scan between the caches */
-		dentries = (sc->nr_to_scan * sb->s_nr_dentry_unused) /
-							total_objects;
-		inodes = (sc->nr_to_scan * sb->s_nr_inodes_unused) /
-							total_objects;
-		if (fs_objects)
-			fs_objects = (sc->nr_to_scan * fs_objects) /
-							total_objects;
-		/*
-		 * prune the dcache first as the icache is pinned by it, then
-		 * prune the icache, followed by the filesystem specific caches
-		 */
-		prune_dcache_sb(sb, dentries);
-		prune_icache_sb(sb, inodes);
-
-		if (fs_objects && sb->s_op->free_cached_objects) {
-			sb->s_op->free_cached_objects(sb, fs_objects);
-			fs_objects = sb->s_op->nr_cached_objects(sb);
-		}
-		total_objects = sb->s_nr_dentry_unused +
-				sb->s_nr_inodes_unused + fs_objects;
+	if (fs_objects && sb->s_op->free_cached_objects) {
+		sb->s_op->free_cached_objects(sb, fs_objects);
+		fs_objects = sb->s_op->nr_cached_objects(sb);
 	}
+	total_objects = sb->s_nr_dentry_unused +
+			sb->s_nr_inodes_unused + fs_objects;
 
 	total_objects = (total_objects / 100) * sysctl_vfs_cache_pressure;
 	drop_super(sb);
