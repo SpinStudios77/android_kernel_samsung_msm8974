@@ -996,6 +996,12 @@ static inline void inc_nr_running(struct rq *rq)
 	nr_stats->nr_last_stamp = rq->clock_task;
 	rq->nr_running++;
 	write_seqcount_end(&nr_stats->ave_seqcnt);
+
+#ifdef CONFIG_SMP
+	/* a task has to wait: CPUs that become idle shall come and get it */
+	if (rq->nr_running == 2 && !rq->rd->overload)
+		rq->rd->overload = true;
+#endif
 }
 
 static inline void dec_nr_running(struct rq *rq)
