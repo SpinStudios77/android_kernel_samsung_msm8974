@@ -1001,6 +1001,8 @@ first_try:
 
 		} else {
 			DECLARE_COMPLETION_ONSTACK(done);
+			bool interrupted = false;
+
  			req = ep->req;
  			req->buf      = data;
  			req->length   = buffer_len;
@@ -1011,18 +1013,25 @@ first_try:
 
  			if (unlikely(ret < 0)) {
  				/* nop */
- 			} else if (unlikely(
- 				   wait_for_completion_interruptible(&done))) {
- 				ret = -EINTR;
- 				usb_ep_dequeue(ep->ep, req);
  			} else {
+				if (unlikely(wait_for_completion_interruptible(&done))) {
+					/*
+					 * To avoid race condition with ffs_epfile_io_complete,
+					 * dequeue the request first then check
+					 * status. usb_ep_dequeue API should guarantee no race
+					 * condition with req->complete callback.
+					 */
+					usb_ep_dequeue(ep->ep, req);
+					interrupted = ep->status < 0;
+				}
+
  				spin_lock_irq(&epfile->ffs->eps_lock);
  				/*
  				 * While we were acquiring lock endpoint got disabled
  				 * (disconnect) or changed (composition switch) ?
  				 */
  				if (epfile->ep == ep)
- 					ret = ep->status;
+ 					ret = interrupted ? -EINTR : ep->status;
  				else
  					ret = -ENODEV;
  				spin_unlock_irq(&epfile->ffs->eps_lock);
