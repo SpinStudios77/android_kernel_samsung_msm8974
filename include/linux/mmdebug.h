@@ -3,8 +3,10 @@
 
 #ifdef CONFIG_DEBUG_VM
 #define VM_BUG_ON(cond) BUG_ON(cond)
+#define VM_WARN_ON(cond) WARN_ON(cond)
 #else
 #define VM_BUG_ON(cond) do { (void)(cond); } while (0)
+#define VM_WARN_ON(cond) do { (void)(cond); } while (0)
 #endif
 
 #ifdef CONFIG_DEBUG_VIRTUAL
