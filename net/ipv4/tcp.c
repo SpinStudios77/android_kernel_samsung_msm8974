@@ -3561,10 +3561,8 @@ EXPORT_SYMBOL_GPL(tcp_done);
 
 int tcp_abort(struct sock *sk, int err)
 {
-	if (sk->sk_state == TCP_TIME_WAIT) {
-		inet_twsk_put((struct inet_timewait_sock *)sk);
+	if (sk->sk_state == TCP_TIME_WAIT)
 		return -EOPNOTSUPP;
-	}
 
 	/* Don't race with userspace socket closes such as tcp_close. */
 	lock_sock(sk);
@@ -3591,7 +3589,6 @@ int tcp_abort(struct sock *sk, int err)
 	bh_unlock_sock(sk);
 	local_bh_enable();
 	release_sock(sk);
-	sock_put(sk);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(tcp_abort);
