@@ -223,6 +223,7 @@ int fib_validate_source(struct sk_buff *skb, __be32 src, __be32 dst, u8 tos,
 		goto e_inval;
 
 	net = dev_net(dev);
+	fl4.flowi4_uid = sock_net_uid(net, NULL);
 	if (fib_lookup(net, &fl4, &res))
 		goto last_resort;
 	if (res.type != RTN_UNICAST) {
