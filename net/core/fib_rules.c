@@ -408,8 +408,10 @@ static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh, void *arg)
 		rule->uid_range = nla_get_kuid_range(tb);
 
 		if (!uid_range_set(&rule->uid_range) ||
-		    !uid_lte(rule->uid_range.start, rule->uid_range.end))
+		    !uid_lte(rule->uid_range.start, rule->uid_range.end)) {
+			err = -EINVAL;
 			goto errout_free;
+		}
 	} else {
 		rule->uid_range = fib_kuid_range_unset;
 	}
@@ -495,8 +497,10 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh, void *arg)
 
 	if (tb[FRA_UID_RANGE]) {
 		range = nla_get_kuid_range(tb);
-		if (!uid_range_set(&range))
+		if (!uid_range_set(&range)) {
+			err = -EINVAL;
 			goto errout;
+		}
 	} else {
 		range = fib_kuid_range_unset;
 	}
