@@ -181,10 +181,12 @@ ext4_get_acl(struct inode *inode, int type)
  * Set the access or default ACL of an inode.
  *
  * inode->i_mutex: down unless called from ext4_new_inode
+ *
+ * new: the file is just being created, its mode is written by the caller
  */
 static int
 ext4_set_acl(handle_t *handle, struct inode *inode, int type,
-	     struct posix_acl *acl)
+	     struct posix_acl *acl, bool new)
 {
 	int name_index;
 	void *value = NULL;
@@ -197,7 +199,7 @@ ext4_set_acl(handle_t *handle, struct inode *inode, int type,
 	switch (type) {
 	case ACL_TYPE_ACCESS:
 		name_index = EXT4_XATTR_INDEX_POSIX_ACL_ACCESS;
-		if (acl) {
+		if (acl && !new) {
 			error = posix_acl_update_mode(inode, &inode->i_mode, &acl);
 			if (error)
 				return error;
@@ -255,7 +257,7 @@ ext4_init_acl(handle_t *handle, struct inode *inode, struct inode *dir)
 	if (test_opt(inode->i_sb, POSIX_ACL) && acl) {
 		if (S_ISDIR(inode->i_mode)) {
 			error = ext4_set_acl(handle, inode,
-					     ACL_TYPE_DEFAULT, acl);
+					     ACL_TYPE_DEFAULT, acl, true);
 			if (error)
 				goto cleanup;
 		}
@@ -265,7 +267,8 @@ ext4_init_acl(handle_t *handle, struct inode *inode, struct inode *dir)
 
 		if (error > 0) {
 			/* This is an extended ACL */
-			error = ext4_set_acl(handle, inode, ACL_TYPE_ACCESS, acl);
+			error = ext4_set_acl(handle, inode, ACL_TYPE_ACCESS, acl,
+					     true);
 		}
 	}
 cleanup:
@@ -314,7 +317,7 @@ retry:
 		ext4_std_error(inode->i_sb, error);
 		goto out;
 	}
-	error = ext4_set_acl(handle, inode, ACL_TYPE_ACCESS, acl);
+	error = ext4_set_acl(handle, inode, ACL_TYPE_ACCESS, acl, false);
 	ext4_journal_stop(handle);
 	if (error == -ENOSPC &&
 	    ext4_should_retry_alloc(inode->i_sb, &retries))
@@ -410,7 +413,7 @@ retry:
 		error = PTR_ERR(handle);
 		goto release_and_out;
 	}
-	error = ext4_set_acl(handle, inode, type, acl);
+	error = ext4_set_acl(handle, inode, type, acl, false);
 	ext4_journal_stop(handle);
 	if (error == -ENOSPC && ext4_should_retry_alloc(inode->i_sb, &retries))
 		goto retry;
