@@ -71,13 +71,23 @@ static int prune_super(struct shrinker *shrink, struct shrink_control *sc)
 		return -1;
 
 	/*
-	 * Don't call grab_super_passive if we are only asked for the
-	 * number of objects, as it is a potential scalability
-	 * bottleneck. The counts could get updated between the two calls
-	 * anyway. shrinker_rwsem is held, which ensures the safety of
-	 * the call to s_op->nr_cached_objects().
+	 * We don't call grab_super_passive() if we are only asked for the
+	 * number of objects, as it is a scalability bottleneck, so we're
+	 * exposed to partial setup state. Counts can change between the two
+	 * calls, so we really don't need locks here.
+	 *
+	 * However, if we are currently mounting the superblock, the underlying
+	 * filesystem might be in a state of partial construction and hence it
+	 * is dangerous to access it.  grab_super_passive() uses a MS_BORN
+	 * check to avoid this situation, so do the same here. The memory
+	 * barrier is matched with the one in mount_fs() as we don't hold locks
+	 * here.
 	 */
 	if (!sc->nr_to_scan) {
+		if (!(sb->s_flags & MS_BORN))
+			return 0;
+		smp_rmb();
+
 		if (sb->s_op && sb->s_op->nr_cached_objects)
 			fs_objects = sb->s_op->nr_cached_objects(sb);
 
@@ -1278,6 +1288,14 @@ mount_fs(struct file_system_type *type, int flags, const char *name, struct vfsm
 	BUG_ON(!sb);
 	WARN_ON(!sb->s_bdi);
 	WARN_ON(sb->s_bdi == &default_backing_dev_info);
+
+	/*
+	 * Write barrier is for prune_super(). We place it before setting
+	 * MS_BORN as the data dependency between the two functions is the
+	 * superblock structure contents that we just set up, not the MS_BORN
+	 * flag.
+	 */
+	smp_wmb();
 	sb->s_flags |= MS_BORN;
 
 	error = security_sb_kern_mount(sb, flags, secdata);
