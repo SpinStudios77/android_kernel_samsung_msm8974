@@ -185,6 +185,7 @@ static int f2fs_do_sync_file(struct file *file, loff_t start, loff_t end,
 		.nr_to_write = LONG_MAX,
 		.for_reclaim = 0,
 	};
+	unsigned int seq_id = 0;
 
 	if (unlikely(f2fs_readonly(inode->i_sb)))
 		return 0;
@@ -249,7 +250,7 @@ go_write:
 		goto out;
 	}
 sync_nodes:
-	ret = fsync_node_pages(sbi, inode, &wbc, atomic);
+	ret = fsync_node_pages(sbi, inode, &wbc, atomic, &seq_id);
 	if (ret)
 		goto out;
 
@@ -265,7 +266,12 @@ sync_nodes:
 		goto sync_nodes;
 	}
 
-	ret = wait_on_node_pages_writeback(sbi, ino);
+	/*
+	 * If a power cut happens, the node blocks are found one after the other,
+	 * each of them knows where the next one is. So those of other files that
+	 * were written before ours have to be on the disk as well.
+	 */
+	ret = wait_on_node_pages_writeback(sbi, seq_id);
 	if (ret)
 		goto out;
 
