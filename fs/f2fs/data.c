@@ -1762,8 +1762,12 @@ static void f2fs_write_failed(struct address_space *mapping, loff_t to)
 	loff_t i_size = i_size_read(inode);
 
 	if (to > i_size) {
+		down_write(&F2FS_I(inode)->dio_rwsem[WRITE]);
+
 		truncate_pagecache(inode, 0, i_size);
 		truncate_blocks(inode, i_size, true);
+
+		up_write(&F2FS_I(inode)->dio_rwsem[WRITE]);
 	}
 }
 
