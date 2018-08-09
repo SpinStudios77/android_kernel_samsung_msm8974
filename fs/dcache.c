@@ -289,6 +289,8 @@ static void dentry_iput(struct dentry * dentry)
 	if (inode) {
 		dentry->d_inode = NULL;
 		list_del_init(&dentry->d_u.d_alias);
+		/* go through a barrier even if the dentry is unhashed already */
+		write_seqcount_barrier(&dentry->d_seq);
 		spin_unlock(&dentry->d_lock);
 		spin_unlock(&inode->i_lock);
 		if (!inode->i_nlink)
