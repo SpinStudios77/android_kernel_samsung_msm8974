@@ -261,6 +261,7 @@ void ipv6_local_error(struct sock *sk, int err, struct flowi6 *fl6, u32 info)
 	skb_reset_network_header(skb);
 	iph = ipv6_hdr(skb);
 	iph->daddr = fl6->daddr;
+	*(__be32 *)iph = htonl(0x60000000);
 
 	serr = SKB_EXT_ERR(skb);
 	serr->ee.ee_errno = err;
