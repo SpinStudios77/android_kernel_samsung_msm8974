@@ -140,7 +140,7 @@ static inline void fsnotify_nameremove(struct dentry *dentry, int isdir)
 	if (isdir)
 		mask |= FS_ISDIR;
 
-	fsnotify_parent(NULL, dentry, mask);
+	__fsnotify_nameremove(dentry, mask);
 }
 
 /*

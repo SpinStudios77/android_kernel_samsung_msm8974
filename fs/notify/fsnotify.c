@@ -127,6 +127,40 @@ int __fsnotify_parent(struct path *path, struct dentry *dentry, __u32 mask)
 }
 EXPORT_SYMBOL_GPL(__fsnotify_parent);
 
+/**
+ * __fsnotify_nameremove() - Tell a directory that one of its entries is gone
+ * @dentry: The entry
+ * @mask: FS_DELETE, with FS_ISDIR if it was a directory
+ *
+ * The flag DCACHE_FSNOTIFY_PARENT_WATCHED doesn't tell whether the directory is
+ * watched for this: it only stands for what happens to the files themselves.
+ */
+void __fsnotify_nameremove(struct dentry *dentry, __u32 mask)
+{
+	struct dentry *parent;
+	struct inode *p_inode;
+
+	/* d_delete() of a pseudo inode, it has no parent */
+	if (IS_ROOT(dentry))
+		return;
+
+	parent = dget_parent(dentry);
+	p_inode = parent->d_inode;
+
+	/* taking the name is expensive, do it only if somebody wants it */
+	if (p_inode && (p_inode->i_fsnotify_mask & FS_DELETE)) {
+		struct name_snapshot name;
+
+		take_dentry_name_snapshot(&name, dentry);
+		fsnotify(p_inode, mask | FS_EVENT_ON_CHILD, dentry->d_inode,
+			 FSNOTIFY_EVENT_INODE, name.name, 0);
+		release_dentry_name_snapshot(&name);
+	}
+
+	dput(parent);
+}
+EXPORT_SYMBOL_GPL(__fsnotify_nameremove);
+
 static int send_to_group(struct inode *to_tell, struct vfsmount *mnt,
 			 struct fsnotify_mark *inode_mark,
 			 struct fsnotify_mark *vfsmount_mark,
