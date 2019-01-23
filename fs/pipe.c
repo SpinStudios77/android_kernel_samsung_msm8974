@@ -371,6 +371,16 @@ static const struct pipe_buf_operations anon_pipe_buf_ops = {
 	.get = generic_pipe_buf_get,
 };
 
+static const struct pipe_buf_operations anon_pipe_buf_nomerge_ops = {
+	.can_merge = 0,
+	.map = generic_pipe_buf_map,
+	.unmap = generic_pipe_buf_unmap,
+	.confirm = generic_pipe_buf_confirm,
+	.release = anon_pipe_buf_release,
+	.steal = generic_pipe_buf_steal,
+	.get = generic_pipe_buf_get,
+};
+
 static const struct pipe_buf_operations packet_pipe_buf_ops = {
 	.can_merge = 0,
 	.map = generic_pipe_buf_map,
@@ -380,6 +390,17 @@ static const struct pipe_buf_operations packet_pipe_buf_ops = {
 	.steal = generic_pipe_buf_steal,
 	.get = generic_pipe_buf_get,
 };
+
+/**
+ * pipe_buf_mark_unmergeable() - nothing may be added to this buffer any more,
+ *	because another pipe has the same page
+ * @buf: the buffer
+ */
+void pipe_buf_mark_unmergeable(struct pipe_buffer *buf)
+{
+	if (buf->ops == &anon_pipe_buf_ops)
+		buf->ops = &anon_pipe_buf_nomerge_ops;
+}
 
 static ssize_t
 pipe_read(struct kiocb *iocb, const struct iovec *_iov,
