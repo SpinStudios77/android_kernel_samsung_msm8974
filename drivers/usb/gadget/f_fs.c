@@ -1022,6 +1022,7 @@ first_try:
 					 * condition with req->complete callback.
 					 */
 					usb_ep_dequeue(ep->ep, req);
+					wait_for_completion(&done);
 					interrupted = ep->status < 0;
 				}
 
