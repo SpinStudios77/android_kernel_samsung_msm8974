@@ -140,6 +140,9 @@ struct tun_struct {
 	struct tap_filter       txflt;
 	struct socket		socket;
 	struct socket_wq	wq;
+	/* like socket.sk, but still there after the socket was released: the
+	 * open file has a reference of its own */
+	struct sock		*sk;
 
 	int			vnet_hdr_sz;
 
@@ -181,7 +184,7 @@ static int tun_attach(struct tun_struct *tun, struct file *file)
 	tun->socket.file = file;
 	netif_carrier_on(tun->dev);
 	dev_hold(tun->dev);
-	sock_hold(tun->socket.sk);
+	sock_hold(tun->sk);
 	atomic_inc(&tfile->count);
 
 out:
@@ -1148,6 +1151,7 @@ static int tun_set_iff(struct net *net, struct file *file, struct ifreq *ifr)
 		init_waitqueue_head(&tun->wq.wait);
 		tun->socket.ops = &tun_socket_ops;
 		sock_init_data(&tun->socket, sk);
+		tun->sk = sk;
 		sk->sk_write_space = tun_sock_write_space;
 		sk->sk_sndbuf = INT_MAX;
 
@@ -1576,7 +1580,7 @@ static int tun_chr_close(struct inode *inode, struct file *file)
 
 	tun = tfile->tun;
 	if (tun)
-		sock_put(tun->socket.sk);
+		sock_put(tun->sk);
 
 	put_net(tfile->net);
 	kfree(tfile);
