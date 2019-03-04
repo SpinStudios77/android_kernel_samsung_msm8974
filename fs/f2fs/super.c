@@ -681,6 +681,10 @@ static int f2fs_drop_inode(struct inode *inode)
 			sb_start_intwrite(inode->i_sb);
 			f2fs_i_size_write(inode, 0);
 
+			f2fs_submit_merged_bio_cond(F2FS_I_SB(inode), inode,
+					NULL, 0, DATA, WRITE);
+			truncate_inode_pages(inode->i_mapping, 0);
+
 			if (F2FS_HAS_BLOCKS(inode))
 				f2fs_truncate(inode);
 
