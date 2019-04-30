@@ -128,4 +128,3 @@ static inline void hlist_nulls_add_head_rcu(struct hlist_nulls_node *n,
 		   pos = rcu_dereference_raw(hlist_nulls_next_rcu(pos)); 1; });)
 #endif
 #endif
-
