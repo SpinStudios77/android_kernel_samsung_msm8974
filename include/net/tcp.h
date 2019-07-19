@@ -1331,6 +1331,37 @@ static inline struct sk_buff *tcp_send_head(const struct sock *sk)
 	return sk->sk_send_head;
 }
 
+/**
+ * tcp_rtx_queue_head() - oldest packet that was sent but not acknowledged yet
+ * @sk:	socket
+ *
+ * Return: the packet or NULL if there is none
+ */
+static inline struct sk_buff *tcp_rtx_queue_head(const struct sock *sk)
+{
+	struct sk_buff *skb = tcp_write_queue_head(sk);
+
+	if (skb == tcp_send_head(sk))
+		skb = NULL;
+	return skb;
+}
+
+/**
+ * tcp_rtx_queue_tail() - newest packet that was sent but not acknowledged yet
+ * @sk:	socket
+ *
+ * Return: the packet or NULL if there is none
+ */
+static inline struct sk_buff *tcp_rtx_queue_tail(const struct sock *sk)
+{
+	struct sk_buff *skb = tcp_send_head(sk);
+
+	/* empty retransmit queue, for example due to zero window */
+	if (skb == tcp_write_queue_head(sk))
+		return NULL;
+	return skb ? tcp_write_queue_prev(sk, skb) : tcp_write_queue_tail(sk);
+}
+
 static inline bool tcp_skb_is_last(const struct sock *sk,
 				   const struct sk_buff *skb)
 {
