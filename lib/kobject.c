@@ -531,7 +531,13 @@ struct kobject *kobject_get(struct kobject *kobj)
 	return kobj;
 }
 
-static struct kobject *kobject_get_unless_zero(struct kobject *kobj)
+/**
+ * kobject_get_unless_zero() - increment refcount if the object still lives
+ * @kobj: object
+ *
+ * Return: the object, or NULL if its last reference is gone already
+ */
+struct kobject * __must_check kobject_get_unless_zero(struct kobject *kobj)
 {
 	if (!kref_get_unless_zero(&kobj->kref))
 		kobj = NULL;
