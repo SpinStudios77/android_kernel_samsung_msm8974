@@ -234,7 +234,7 @@ void f2fs_init_fsync_node_info(struct f2fs_sb_info *sbi)
 /**
  * f2fs_add_fsync_node_entry() - a node is about to be written
  * @sbi: file system
- * @page: its page, already under writeback
+ * @page: its page, locked, not under writeback yet
  *
  * Has to be called before the block is allocated. The entries are numbered
  * from 1, fsync_seg_id is the last number.
@@ -1513,12 +1513,13 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 	if (IS_DNODE(page) && is_cold_node(page) && !is_fsync_dnode(page))
 		clear_last_fsync(sbi, ino_of_node(page));
 
-	set_page_writeback(page);
-
+	/* should add to global list before clearing PAGECACHE status */
 	if (f2fs_in_warm_node_list(sbi, page))
 		f2fs_add_fsync_node_entry(sbi, page);
 	else
 		seq_id = NULL;
+
+	set_page_writeback(page);
 
 	fio.old_blkaddr = ni.blk_addr;
 	write_node_page(nid, &fio);
@@ -1826,6 +1827,11 @@ int wait_on_node_pages_writeback(struct f2fs_sb_info *sbi, unsigned int seq_id)
 		get_page(page);
 		spin_unlock_irqrestore(&sbi->fsync_node_lock, flags);
 
+		/* it's added to the list a moment before the writeback starts */
+		if (!PageWriteback(page)) {
+			lock_page(page);
+			unlock_page(page);
+		}
 		f2fs_wait_on_page_writeback(page, NODE, true);
 		if (TestClearPageError(page))
 			ret = -EIO;

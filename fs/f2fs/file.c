@@ -297,8 +297,11 @@ sync_nodes:
 	/*
 	 * If a power cut happens, the node blocks are found one after the other,
 	 * each of them knows where the next one is. So those of other files that
-	 * were written before ours have to be on the disk as well.
+	 * were written before ours have to be on the disk as well. If we didn't
+	 * write any, ours can be among those that others are writing now.
 	 */
+	if (!seq_id)
+		seq_id = ACCESS_ONCE(sbi->fsync_seg_id);
 	ret = wait_on_node_pages_writeback(sbi, seq_id);
 	if (ret)
 		goto out;
