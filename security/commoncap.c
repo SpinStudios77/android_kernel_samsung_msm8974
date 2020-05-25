@@ -496,6 +496,7 @@ int cap_bprm_set_creds(struct linux_binprm *bprm)
 	bool effective, has_cap = false, is_setid;
 	int ret;
 
+	new->cap_ambient = old->cap_ambient;
 	if (WARN_ON(!cap_ambient_invariant_ok(old)))
 		return -EPERM;
 
