@@ -226,7 +226,7 @@ static int propagate_one(struct mount *m)
 		}
 		do {
 			struct mount *parent = last_source->mnt_parent;
-			if (last_source == orig_source)
+			if (peers(last_source, orig_source))
 				break;
 			done = parent->mnt_master == p;
 			if (done && peers(n, parent))
