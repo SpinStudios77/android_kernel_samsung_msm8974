@@ -52,11 +52,11 @@ struct ss_vib {
 };
 
 /*
- * Shortest pulse actually driven. An ERM motor needs this long to spin up
- * enough to be felt; shorter requests (keyboard ticks with a low duration
- * setting) would otherwise produce nothing.
+ * Optional floor for the pulse length. 0 (default) drives exactly the
+ * requested duration, so user settings such as a 5 ms keyboard vibration are
+ * honoured; raise it (e.g. 20) if very short pulses are too weak to feel.
  */
-static unsigned int min_on_ms = 20;
+static unsigned int min_on_ms;
 module_param(min_on_ms, uint, 0644);
 MODULE_PARM_DESC(min_on_ms, "Minimum vibration pulse length in ms");
 
