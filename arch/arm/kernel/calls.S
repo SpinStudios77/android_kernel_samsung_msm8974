@@ -396,6 +396,11 @@
 		CALL(sys_getrandom)
 /* 385 */	CALL(sys_memfd_create)
 		CALL(sys_bpf)
+/* 387 - 435: not implemented */
+.rept 49
+		CALL(sys_ni_syscall)
+.endr
+/* 436 */	CALL(sys_close_range)
 #ifndef syscalls_counted
 .equ syscalls_padding, ((NR_syscalls + 3) & ~3) - NR_syscalls
 #define syscalls_counted
