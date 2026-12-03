@@ -1132,6 +1132,67 @@ out_unlock:
 EXPORT_SYMBOL(sys_close);
 
 /*
+ * Minimal backport of close_range(2) (Linux 5.9, CLOSE_RANGE_CLOEXEC from
+ * 5.11). Android 16's bionic posix_spawn(POSIX_SPAWN_CLOEXEC_DEFAULT) calls
+ * close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) in the child and exits with 127
+ * if it fails, which breaks clatd (464XLAT) and dnsmasq (tethering).
+ * CLOSE_RANGE_UNSHARE is not supported and is rejected with -EINVAL.
+ */
+#define CLOSE_RANGE_UNSHARE	(1U << 1)
+#define CLOSE_RANGE_CLOEXEC	(1U << 2)
+
+SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
+		unsigned int, flags)
+{
+	struct files_struct *files = current->files;
+	struct fdtable *fdt;
+	struct file *filp;
+	unsigned int i;
+
+	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+	if (flags & CLOSE_RANGE_UNSHARE)
+		return -EINVAL;
+	if (fd > max_fd)
+		return -EINVAL;
+
+	if (flags & CLOSE_RANGE_CLOEXEC) {
+		spin_lock(&files->file_lock);
+		fdt = files_fdtable(files);
+		if (fd < fdt->max_fds) {
+			if (max_fd >= fdt->max_fds)
+				max_fd = fdt->max_fds - 1;
+			for (i = fd; i <= max_fd; i++)
+				if (fdt->fd[i])
+					__set_close_on_exec(i, fdt);
+		}
+		spin_unlock(&files->file_lock);
+		return 0;
+	}
+
+	for (i = fd; i <= max_fd; i++) {
+		spin_lock(&files->file_lock);
+		fdt = files_fdtable(files);
+		if (i >= fdt->max_fds) {
+			spin_unlock(&files->file_lock);
+			break;
+		}
+		filp = fdt->fd[i];
+		if (!filp) {
+			spin_unlock(&files->file_lock);
+			continue;
+		}
+		rcu_assign_pointer(fdt->fd[i], NULL);
+		__clear_close_on_exec(i, fdt);
+		__put_unused_fd(files, i);
+		spin_unlock(&files->file_lock);
+		filp_close(filp, files);
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
  * This routine simulates a hangup on the tty, to arrange that users
  * are given clean terminals at login time.
  */
