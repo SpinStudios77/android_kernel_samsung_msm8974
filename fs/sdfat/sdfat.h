@@ -121,6 +121,8 @@ struct sdfat_mount_options {
 	unsigned char casesensitive;
 	unsigned char adj_hidsect;
 	unsigned char tz_utc;
+	unsigned char time_offset_set; /* time_offset= given */
+	int time_offset;            /* local time = UTC + time_offset minutes */
 	unsigned char improved_allocation;
 	unsigned char defrag;
 	unsigned char symlink;      /* support symlink operation */
