@@ -243,6 +243,20 @@ static time_t accum_days_in_year[] = {
 };
 
 #define TIMEZONE_SEC(x)	((x) * 15 * SECS_PER_MIN)
+
+/**
+ * sdfat_minuteswest - local timezone of a volume, in minutes west of UTC
+ * @sbi: superblock info; its time_offset= option (minutes east, as vold passes for
+ *       FAT volumes) wins over the kernel-wide sys_tz, which Android never sets.
+ *
+ * Return: minutes west of UTC to use for local-time timestamps.
+ */
+static int sdfat_minuteswest(struct sdfat_sb_info *sbi)
+{
+	if (sbi->options.time_offset_set)
+		return -sbi->options.time_offset;
+	return sys_tz.tz_minuteswest;
+}
 /* Convert a FAT time/date pair to a UNIX date (seconds since 1 1 70). */
 void sdfat_time_fat2unix(struct sdfat_sb_info *sbi, sdfat_timespec_t *ts,
 								DATE_TIME_T *tp)
@@ -264,7 +278,7 @@ void sdfat_time_fat2unix(struct sdfat_sb_info *sbi, sdfat_timespec_t *ts,
 
 	/* Treat as local time */
 	if (!sbi->options.tz_utc && !tp->Timezone.valid) {
-		ts->tv_sec += sys_tz.tz_minuteswest * SECS_PER_MIN;
+		ts->tv_sec += sdfat_minuteswest(sbi) * SECS_PER_MIN;
 		return;
 	}
 
@@ -279,7 +293,7 @@ void sdfat_time_fat2unix(struct sdfat_sb_info *sbi, sdfat_timespec_t *ts,
 		ts->tv_sec += TIMEZONE_SEC(0x80 - tp->Timezone.off);
 }
 
-#define TIMEZONE_CUR_OFFSET()	((sys_tz.tz_minuteswest / (-15)) & 0x7F)
+#define TIMEZONE_CUR_OFFSET(sbi)	((sdfat_minuteswest(sbi) / (-15)) & 0x7F)
 /* Convert linear UNIX date to a FAT time/date pair. */
 void sdfat_time_unix2fat(struct sdfat_sb_info *sbi, sdfat_timespec_t *ts,
 								DATE_TIME_T *tp)
@@ -293,10 +307,10 @@ void sdfat_time_unix2fat(struct sdfat_sb_info *sbi, sdfat_timespec_t *ts,
 
 	/* Treats as local time with proper time */
 	if (tz_valid || !sbi->options.tz_utc) {
-		second -= sys_tz.tz_minuteswest * SECS_PER_MIN;
+		second -= sdfat_minuteswest(sbi) * SECS_PER_MIN;
 		if (tz_valid) {
 			tp->Timezone.valid = 1;
-			tp->Timezone.off = TIMEZONE_CUR_OFFSET();
+			tp->Timezone.off = TIMEZONE_CUR_OFFSET(sbi);
 		}
 	}
 
