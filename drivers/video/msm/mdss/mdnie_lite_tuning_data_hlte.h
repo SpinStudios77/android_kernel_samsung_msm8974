@@ -4855,13 +4855,14 @@ char *mdnie_tune_value[MAX_mDNIe_MODE][MAX_BACKGROUND_MODE][MAX_OUTDOOR_MODE][2]
 			MOVIE_MODE (outdoor off/on)
 			AUTO_MODE (outdoor off/on)
 		*/
-		// UI_APP
+		// UI_APP (outdoor: Samsung only tuned video/camera; reuse the video outdoor table so
+		// LiveDisplay's outdoor mode, which never leaves the UI scenario, has an effect)
 		{
-			{{DYNAMIC_UI_1, DYNAMIC_UI_2}, {NULL, NULL}},
-			{{STANDARD_UI_1, STANDARD_UI_2}, {NULL, NULL}},
-			{{NATURAL_UI_1, NATURAL_UI_2}, {NULL, NULL}},
-			{{MOVIE_UI_1, MOVIE_UI_2}, {NULL, NULL}},
-			{{AUTO_UI_1, AUTO_UI_2}, {NULL, NULL}},
+			{{DYNAMIC_UI_1, DYNAMIC_UI_2}, {OUTDOOR_VIDEO_1, OUTDOOR_VIDEO_2}},
+			{{STANDARD_UI_1, STANDARD_UI_2}, {OUTDOOR_VIDEO_1, OUTDOOR_VIDEO_2}},
+			{{NATURAL_UI_1, NATURAL_UI_2}, {OUTDOOR_VIDEO_1, OUTDOOR_VIDEO_2}},
+			{{MOVIE_UI_1, MOVIE_UI_2}, {OUTDOOR_VIDEO_1, OUTDOOR_VIDEO_2}},
+			{{AUTO_UI_1, AUTO_UI_2}, {OUTDOOR_VIDEO_1, OUTDOOR_VIDEO_2}},
 		},
 		// VIDEO_APP
 		{
