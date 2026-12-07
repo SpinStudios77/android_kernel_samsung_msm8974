@@ -133,7 +133,17 @@ extern unsigned int kobjsize(const void *objp);
 
 #define VM_CAN_NONLINEAR 0x08000000	/* Has ->fault & does nonlinear pages */
 #define VM_MIXEDMAP	0x10000000	/* Can contain "struct page" and pure PFN pages */
+#ifdef CONFIG_PPC
 #define VM_SAO		0x20000000	/* Strong Access Ordering (powerpc) */
+#define VM_WIPEONFORK	0
+#else
+/*
+ * Every vm_flags bit is taken on 32-bit 3.4, so reuse the powerpc-only VM_SAO bit:
+ * MADV_WIPEONFORK gives the child zeroed (fresh anonymous) memory instead of a copy.
+ */
+#define VM_SAO		0
+#define VM_WIPEONFORK	0x20000000	/* Wipe VMA contents in child. */
+#endif
 #define VM_PFN_AT_MMAP	0x40000000	/* PFNMAP vma that is fully mapped at mmap time */
 #define VM_MERGEABLE	0x80000000	/* KSM may merge identical pages */
 
