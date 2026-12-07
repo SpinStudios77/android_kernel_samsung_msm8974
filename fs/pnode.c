@@ -195,7 +195,7 @@ static struct mount *next_group(struct mount *m, struct mount *origin)
 }
 
 /* all accesses are serialized by namespace_sem */
-static struct mount *last_dest, *last_source, *dest_master;
+static struct mount *last_dest, *last_source, *dest_master, *orig_source;
 static struct dentry *mp_dentry;
 static struct list_head *list;
 
@@ -236,6 +236,11 @@ static int propagate_one(struct mount *m)
 	child = copy_tree(last_source, last_source->mnt.mnt_root, type);
 	if (IS_ERR(child))
 		return PTR_ERR(child);
+	/* A propagated copy has the per-mount options of the mount propagated. */
+	if (child->mnt.mnt_sb == orig_source->mnt.mnt_sb &&
+	    child->mnt.mnt_sb->s_op->copy_mnt_data)
+		child->mnt.mnt_sb->s_op->copy_mnt_data(child->mnt.data,
+						      orig_source->mnt.data);
 	mnt_set_mountpoint(m, mp_dentry, child);
 	last_dest = m;
 	last_source = child;
@@ -274,6 +279,7 @@ int propagate_mnt(struct mount *dest_mnt, struct dentry *dest_dentry,
 	 */
 	last_dest = dest_mnt;
 	last_source = source_mnt;
+	orig_source = source_mnt;
 	mp_dentry = dest_dentry;
 	list = tree_list;
 	dest_master = dest_mnt->mnt_master;
@@ -397,36 +403,35 @@ int propagate_umount(struct list_head *list)
 	return 0;
 }
 
-/*
- *  Iterates over all slaves, and slaves of slaves.
+/**
+ * propagate_remount - copy per-mount data to every propagated copy of a mount
+ * @mnt: the mount that was just remounted with new per-mount data
+ *
+ * The copies of @mnt in other mount namespaces are mounted at the propagation
+ * targets of its parent, on the same mountpoint. Update all of them (pre-4.11
+ * kernels can leave several side mounts on one mountpoint). Caller holds
+ * namespace_sem.
+ *
+ * Return: nothing.
  */
-static struct mount *next_descendent(struct mount *root, struct mount *cur)
-{
-	if (!IS_MNT_NEW(cur) && !list_empty(&cur->mnt_slave_list))
-		return first_slave(cur);
-	do {
-		struct mount *master = cur->mnt_master;
-
-		if (!master || cur->mnt_slave.next != &master->mnt_slave_list) {
-			struct mount *next = next_slave(cur);
-
-			return (next == root) ? NULL : next;
-		}
-		cur = master;
-	} while (cur != root);
-	return NULL;
-}
-
 void propagate_remount(struct mount *mnt)
 {
-	struct mount *m = mnt;
+	struct mount *parent = mnt->mnt_parent;
 	struct super_block *sb = mnt->mnt.mnt_sb;
+	struct mount *p, *m;
 
-	if (sb->s_op->copy_mnt_data) {
-		m = next_descendent(mnt, m);
-		while (m) {
-			sb->s_op->copy_mnt_data(m->mnt.data, mnt->mnt.data);
-			m = next_descendent(mnt, m);
+	if (!sb->s_op->copy_mnt_data || parent == mnt)
+		return;
+
+	br_write_lock(&vfsmount_lock);
+	for (p = propagation_next(parent, parent); p;
+			p = propagation_next(p, parent)) {
+		list_for_each_entry(m, &p->mnt_mounts, mnt_child) {
+			if (m != mnt && m->mnt_mountpoint == mnt->mnt_mountpoint &&
+			    m->mnt.mnt_sb == sb &&
+			    m->mnt.mnt_root == mnt->mnt.mnt_root)
+				sb->s_op->copy_mnt_data(m->mnt.data, mnt->mnt.data);
 		}
 	}
+	br_write_unlock(&vfsmount_lock);
 }

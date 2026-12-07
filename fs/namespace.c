@@ -539,7 +539,8 @@ struct vfsmount *lookup_mnt(struct path *path)
 	struct mount *child_mnt;
 
 	br_read_lock(&vfsmount_lock);
-	child_mnt = __lookup_mnt(path->mnt, path->dentry, 1);
+	/* Newest side mount wins (see __lookup_mnt callers in namei.c). */
+	child_mnt = __lookup_mnt(path->mnt, path->dentry, 0);
 	if (child_mnt) {
 		mnt_add_count(child_mnt, 1);
 		br_read_unlock(&vfsmount_lock);
@@ -1730,12 +1731,8 @@ static int do_remount(struct path *path, int flags, int mnt_flags,
 	down_write(&sb->s_umount);
 	if (flags & MS_BIND)
 		err = change_mount_flags(path->mnt, flags);
-	else {
+	else
 		err = do_remount_sb2(path->mnt, sb, flags, data, 0);
-		br_write_lock(&vfsmount_lock);
-		propagate_remount(mnt);
-		br_write_unlock(&vfsmount_lock);
-	}
 	if (!err) {
 		br_write_lock(&vfsmount_lock);
 		mnt_flags |= mnt->mnt.mnt_flags & ~MNT_USER_SETTABLE_MASK;
@@ -1743,6 +1740,12 @@ static int do_remount(struct path *path, int flags, int mnt_flags,
 		br_write_unlock(&vfsmount_lock);
 	}
 	up_write(&sb->s_umount);
+	if (!err && !(flags & MS_BIND)) {
+		/* Give the copies in other namespaces the new per-mount data. */
+		down_read(&namespace_sem);
+		propagate_remount(mnt);
+		up_read(&namespace_sem);
+	}
 	if (!err) {
 		br_write_lock(&vfsmount_lock);
 		touch_mnt_namespace(mnt->mnt_ns);
