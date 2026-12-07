@@ -1133,13 +1133,64 @@ out:
 	return size;
 }
 #else
+/*
+ * Variable key backlight: the key LEDs run from a dedicated supply (vdd_led,
+ * pm8941 L13 on hlte), so lowering its voltage dims them. Brightness levels
+ * 2..254 map linearly from led_min_uv to TKEY_LED_MAX_UV; 1 and 255 are full
+ * brightness (1 keeps the old on/off interface working). led_min_uv can be
+ * tuned at runtime through /sys/module/cypress_touchkey/parameters/.
+ */
+#define TKEY_LED_MAX_UV	3300000
+#define TKEY_LED_FLOOR_UV	1800000
+static unsigned int led_min_uv = 2650000;
+module_param(led_min_uv, uint, 0644);
+MODULE_PARM_DESC(led_min_uv, "Key LED supply (uV) at the lowest brightness level");
+
+/**
+ * cypress_touchkey_led_uv() - LED supply voltage for a brightness level
+ * @level: brightness from 1 to 255 (1 and 255 mean full brightness)
+ *
+ * Return: the vdd_led voltage in microvolts.
+ */
+static int cypress_touchkey_led_uv(int level)
+{
+	int min_uv = clamp_t(int, led_min_uv, TKEY_LED_FLOOR_UV, TKEY_LED_MAX_UV);
+
+	if (level <= 1 || level >= 255)
+		return TKEY_LED_MAX_UV;
+	return min_uv + (TKEY_LED_MAX_UV - min_uv) * (level - 2) / 253;
+}
+
+/**
+ * cypress_touchkey_set_led_level() - set the key LED supply for a brightness
+ * @info: touchkey driver data
+ * @level: brightness from 1 to 255
+ *
+ * Only acts when the LEDs are powered by a regulator (vdd_led-supply).
+ *
+ * Return: nothing; failures are logged.
+ */
+static void cypress_touchkey_set_led_level(struct cypress_touchkey_info *info,
+					   int level)
+{
+	int uv = cypress_touchkey_led_uv(level);
+	int rc;
+
+	if (info->pdata->vdd_led >= 0 || IS_ERR_OR_NULL(info->vdd_led))
+		return;
+	rc = regulator_set_voltage(info->vdd_led, uv, TKEY_LED_MAX_UV);
+	if (rc)
+		dev_err(&info->client->dev, "%s: vdd_led %d uV failed %d\n",
+			__func__, uv, rc);
+}
+
 static ssize_t cypress_touchkey_led_control(struct device *dev,
 				 struct device_attribute *attr, const char *buf,
 				 size_t size)
 {
 	struct cypress_touchkey_info *info = dev_get_drvdata(dev);
 	int data;
-	int ret;	
+	int ret;
 	static const int ledCmd[] = {TK_CMD_LED_OFF, TK_CMD_LED_ON};
 
 	dev_info(&info->client->dev, "called %s\n", __func__);
@@ -1151,10 +1202,15 @@ static ssize_t cypress_touchkey_led_control(struct device *dev,
 		return size;
 	}
 
-	if (data != 0 && data != 1) {
+	if (data < 0 || data > 255) {
 		dev_err(&info->client->dev, "%s wrong cmd %x\n",
 			__func__, data);
 		return size;
+	}
+
+	if (data) {
+		cypress_touchkey_set_led_level(info, data);
+		data = 1;
 	}
 
 	if (!info->enabled) {
