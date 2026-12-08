@@ -1142,7 +1142,7 @@ out:
  */
 #define TKEY_LED_MAX_UV	3300000
 #define TKEY_LED_FLOOR_UV	1800000
-static unsigned int led_min_uv = 2650000;
+static unsigned int led_min_uv = 2400000;	/* tuned on hlte: barely visible at 5% */
 module_param(led_min_uv, uint, 0644);
 MODULE_PARM_DESC(led_min_uv, "Key LED supply (uV) at the lowest brightness level");
 
