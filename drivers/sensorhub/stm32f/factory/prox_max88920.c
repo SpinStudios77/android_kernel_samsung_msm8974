@@ -152,15 +152,38 @@ static ssize_t proximity_raw_data_show(struct device *dev,
 	return sprintf(buf, "%u\n", get_proximity_rawdata(data));
 }
 
+#if defined(CONFIG_SEC_H_PROJECT)
+/*
+ * Galaxy Note 3: thresholds above the calibrated crosstalk offset (uProxCanc, the idle raw value
+ * stored in /efs/prox_cal). Samsung's formula puts "near" 80 counts above it, which needs the hand
+ * almost on the glass for hand-wave gestures; +60/+40 was tuned on a calibrated MAX88920 (idle
+ * ~125, covered 1004, idle noise about +-5) for hand wave and in-call screen off.
+ */
+#define PROX_CAL_HIGH_MARGIN	60
+#define PROX_CAL_LOW_MARGIN	40
+#endif
+
+/**
+ * get_proximity_threshold - derive the near/far thresholds from the calibration offset
+ * @data: sensor hub driver data; uProxCanc must hold the calibrated idle raw value.
+ *
+ * Return: SUCCESS when the thresholds were updated, FAIL when the offset is too small to be a
+ * real calibration (the defaults are kept).
+ */
 static int get_proximity_threshold(struct ssp_data *data)
 {
 	if (data->uProxCanc <= (data->uProxLoThresh_default >> 1))
 		return FAIL;
 
+#if defined(CONFIG_SEC_H_PROJECT)
+	data->uProxHiThresh = data->uProxCanc + PROX_CAL_HIGH_MARGIN;
+	data->uProxLoThresh = data->uProxCanc + PROX_CAL_LOW_MARGIN;
+#else
 	data->uProxHiThresh = data->uProxHiThresh_default
 		+ (data->uProxCanc - (data->uProxLoThresh_default >> 1));
 	data->uProxLoThresh = data->uProxLoThresh_default
 		+ (data->uProxCanc - (data->uProxLoThresh_default >> 1));
+#endif
 
 	return SUCCESS;
 }
