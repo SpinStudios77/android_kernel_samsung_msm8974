@@ -2081,6 +2081,7 @@ static void tkey_check_ic(struct cypress_touchkey_info *info)
 #ifdef CONFIG_FB
 static int fb_notifier_callback(struct notifier_block *self,
 	unsigned long event, void *data);
+static void cypress_touchkey_fb_resume_work(struct work_struct *work);
 #endif
 
 static int __devinit cypress_touchkey_probe(struct i2c_client *client,
@@ -2275,6 +2276,7 @@ static int __devinit cypress_touchkey_probe(struct i2c_client *client,
 */
 
 #ifdef CONFIG_FB
+	INIT_WORK(&info->fb_resume_work, cypress_touchkey_fb_resume_work);
 	info->fb_notif.notifier_call = fb_notifier_callback;
 	if (fb_register_client(&info->fb_notif))
 		pr_err("%s: could not create fb notifier\n", __func__);
@@ -2326,6 +2328,7 @@ static int __devexit cypress_touchkey_remove(struct i2c_client *client)
 	input_free_device(info->input_dev);
 #ifdef CONFIG_FB
 	fb_unregister_client(&info->fb_notif);
+	cancel_work_sync(&info->fb_resume_work);
 #endif
 	kfree(info);
 	return 0;
@@ -2445,6 +2448,24 @@ static void cypress_input_close(struct input_dev *dev)
 #endif
 
 #ifdef CONFIG_FB
+/**
+ * cypress_touchkey_fb_resume_work() - resume the touch keys after the display was unblanked
+ * @work: the fb_resume_work member of struct cypress_touchkey_info
+ *
+ * Runs on the system workqueue so that powering the keys up (supply ramp, ~150 ms of waits and
+ * the 130 ms autocalibration sleep) happens in parallel with the display coming on instead of
+ * inside the FBIOBLANK ioctl, which delayed every screen-on.
+ *
+ * Return: nothing.
+ */
+static void cypress_touchkey_fb_resume_work(struct work_struct *work)
+{
+	struct cypress_touchkey_info *info =
+			container_of(work, struct cypress_touchkey_info, fb_resume_work);
+
+	cypress_touchkey_resume(&info->client->dev);
+}
+
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -2459,9 +2480,11 @@ static int fb_notifier_callback(struct notifier_block *self,
 		case FB_BLANK_NORMAL:
 		case FB_BLANK_VSYNC_SUSPEND:
 		case FB_BLANK_HSYNC_SUSPEND:
-			cypress_touchkey_resume(&info->client->dev);
+			schedule_work(&info->fb_resume_work);
 			break;
 		case FB_BLANK_POWERDOWN:
+			/* a resume still in flight must finish before the keys are powered down */
+			flush_work(&info->fb_resume_work);
 			cypress_touchkey_suspend(&info->client->dev);
 			break;
 		default:

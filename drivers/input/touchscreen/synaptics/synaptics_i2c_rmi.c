@@ -5139,6 +5139,7 @@ extern int get_lcd_attached(void);
 #ifdef CONFIG_FB
 static int fb_notifier_callback(struct notifier_block *self,
 	unsigned long event, void *data);
+static void synaptics_rmi4_fb_resume_work(struct work_struct *work);
 #endif
 
 /**
@@ -5396,6 +5397,7 @@ err_tsp_reboot:
 #endif
 
 #ifdef CONFIG_FB
+	INIT_WORK(&rmi4_data->fb_resume_work, synaptics_rmi4_fb_resume_work);
 	rmi4_data->fb_notif.notifier_call = fb_notifier_callback;
 	if (fb_register_client(&rmi4_data->fb_notif))
 		pr_err("%s: could not create fb notifier\n", __func__);
@@ -5520,6 +5522,7 @@ static int __devexit synaptics_rmi4_remove(struct i2c_client *client)
 
 #ifdef CONFIG_FB
 	fb_unregister_client(&rmi4_data->fb_notif);
+	cancel_work_sync(&rmi4_data->fb_resume_work);
 #endif
 
 	kfree(rmi4_data);
@@ -5935,6 +5938,24 @@ static int synaptics_rmi4_resume(struct device *dev)
 #endif
 
 #ifdef CONFIG_FB
+/**
+ * synaptics_rmi4_fb_resume_work() - resume the touchscreen after the display was unblanked
+ * @work: the fb_resume_work member of struct synaptics_rmi4_data
+ *
+ * Runs on the system workqueue so that powering the sensor up (supply ramp, reset and
+ * firmware wait, ~115 ms) happens in parallel with the display coming on instead of inside
+ * the FBIOBLANK ioctl, which delayed every screen-on.
+ *
+ * Return: nothing.
+ */
+static void synaptics_rmi4_fb_resume_work(struct work_struct *work)
+{
+	struct synaptics_rmi4_data *rmi4_data =
+			container_of(work, struct synaptics_rmi4_data, fb_resume_work);
+
+	synaptics_rmi4_resume(&rmi4_data->i2c_client->dev);
+}
+
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -5949,9 +5970,11 @@ static int fb_notifier_callback(struct notifier_block *self,
 		case FB_BLANK_NORMAL:
 		case FB_BLANK_VSYNC_SUSPEND:
 		case FB_BLANK_HSYNC_SUSPEND:
-			synaptics_rmi4_resume(&rmi4_data->i2c_client->dev);
+			schedule_work(&rmi4_data->fb_resume_work);
 			break;
 		case FB_BLANK_POWERDOWN:
+			/* a resume still in flight must finish before the sensor is stopped */
+			flush_work(&rmi4_data->fb_resume_work);
 			synaptics_rmi4_suspend(&rmi4_data->i2c_client->dev);
 			break;
 		default:

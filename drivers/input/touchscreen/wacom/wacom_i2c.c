@@ -1437,6 +1437,7 @@ static int wacom_i2c_remove(struct i2c_client *client)
 
 #ifdef CONFIG_FB
 	fb_unregister_client(&wac_i2c->fb_notif);
+	cancel_work_sync(&wac_i2c->fb_resume_work);
 #endif
 
 	kfree(wac_i2c);
@@ -1471,6 +1472,7 @@ static void wacom_i2c_late_resume(struct early_suspend *h)
 #ifdef CONFIG_FB
 static int fb_notifier_callback(struct notifier_block *self,
 	unsigned long event, void *data);
+static void wacom_i2c_fb_resume_work(struct work_struct *work);
 #endif
 
 static int wacom_i2c_probe(struct i2c_client *client,
@@ -1782,6 +1784,7 @@ static int wacom_i2c_probe(struct i2c_client *client,
 #ifdef CONFIG_FB
 	wac_i2c->fb_disabled = false;
 
+	INIT_WORK(&wac_i2c->fb_resume_work, wacom_i2c_fb_resume_work);
 	wac_i2c->fb_notif.notifier_call = fb_notifier_callback;
 	if (fb_register_client(&wac_i2c->fb_notif))
 		pr_err("%s: could not create fb notifier\n", __func__);
@@ -1830,6 +1833,22 @@ err_wacom_i2c_bootloader_ver:
 }
 
 #ifdef CONFIG_FB
+/**
+ * wacom_i2c_fb_resume_work() - enable the pen digitizer after the display was unblanked
+ * @work: the fb_resume_work member of struct wacom_i2c
+ *
+ * Runs on the system workqueue so that powering the digitizer up happens in parallel with the
+ * display coming on instead of inside the FBIOBLANK ioctl, which delayed every screen-on.
+ *
+ * Return: nothing.
+ */
+static void wacom_i2c_fb_resume_work(struct work_struct *work)
+{
+	struct wacom_i2c *wac_i2c = container_of(work, struct wacom_i2c, fb_resume_work);
+
+	wacom_i2c_enable(wac_i2c);
+}
+
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -1844,10 +1863,12 @@ static int fb_notifier_callback(struct notifier_block *self,
 		case FB_BLANK_VSYNC_SUSPEND:
 		case FB_BLANK_HSYNC_SUSPEND:
 			wac_i2c->fb_disabled = false;
-			wacom_i2c_enable(wac_i2c);
+			schedule_work(&wac_i2c->fb_resume_work);
 			break;
 		case FB_BLANK_POWERDOWN:
 			wac_i2c->fb_disabled = true;
+			/* an enable still in flight must finish before the digitizer is disabled */
+			flush_work(&wac_i2c->fb_resume_work);
 			wacom_i2c_disable(wac_i2c);
 			break;
 		default:

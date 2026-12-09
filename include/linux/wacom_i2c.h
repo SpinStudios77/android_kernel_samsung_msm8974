@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/wakelock.h>
 #include <linux/cpufreq.h>
+#include <linux/workqueue.h>
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #include <linux/earlysuspend.h>
 #endif
@@ -319,6 +320,8 @@ struct wacom_i2c {
 #ifdef CONFIG_FB
 	struct notifier_block fb_notif;
 	bool fb_disabled;
+	/* enables the pen after unblank without holding up the display */
+	struct work_struct fb_resume_work;
 #endif
 };
 

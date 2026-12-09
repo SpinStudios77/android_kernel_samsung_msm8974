@@ -25,6 +25,7 @@
 #include <linux/device.h>
 #include <linux/i2c/synaptics_rmi.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #include <linux/earlysuspend.h>
@@ -1272,6 +1273,8 @@ struct synaptics_rmi4_data {
 
 #ifdef CONFIG_FB
 	struct notifier_block fb_notif;
+	/* resumes the sensor after unblank without holding up the display */
+	struct work_struct fb_resume_work;
 #endif
 
 	int (*i2c_read)(struct synaptics_rmi4_data *pdata, unsigned short addr,

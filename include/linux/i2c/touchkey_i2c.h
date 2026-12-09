@@ -11,6 +11,7 @@
 
 #ifndef __LINUX_CYPRESS_TOUCHKEY_H
 #define __LINUX_CYPRESS_TOUCHKEY_H
+#include <linux/workqueue.h>
 extern struct class *sec_class;
 
 #ifdef CONFIG_SAMSUNG_LPM_MODE
@@ -370,6 +371,8 @@ struct cypress_touchkey_info {
 
 #if defined(CONFIG_FB) && (defined(CONFIG_KEYBOARD_CYPRESS_TOUCHKEY) || defined(CONFIG_KEYBOARD_CYPRESS_TOUCHKEY_H))
 	struct notifier_block fb_notif;
+	/* resumes the keys after unblank without holding up the display */
+	struct work_struct fb_resume_work;
 #endif
 };
 
