@@ -9,7 +9,8 @@
  *
  */
 
-#define SEC_TOUCHKEY_DEBUG
+/* Debug logs: off, the LED path alone logged twice per key backlight toggle. */
+/* #define SEC_TOUCHKEY_DEBUG */
 /* #define SEC_TOUCHKEY_VERBOSE_DEBUG */
 
 #include <linux/kernel.h>
@@ -1065,7 +1066,7 @@ static ssize_t cypress_touchkey_led(struct device *dev,
 	int data;
 	int ret;
 
-	dev_info(&info->client->dev, "called %s\n", __func__);
+	dev_dbg(&info->client->dev, "called %s\n", __func__);
 	ret = sscanf(buf, "%d", &data);
 
 	if (ret != 1) {
@@ -1193,7 +1194,7 @@ static ssize_t cypress_touchkey_led_control(struct device *dev,
 	int ret;
 	static const int ledCmd[] = {TK_CMD_LED_OFF, TK_CMD_LED_ON};
 
-	dev_info(&info->client->dev, "called %s\n", __func__);
+	dev_dbg(&info->client->dev, "called %s\n", __func__);
 	ret = sscanf(buf, "%d", &data);
 
 	if (ret != 1) {
