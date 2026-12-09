@@ -3387,8 +3387,12 @@ static struct platform_driver msm_thermal_device_driver = {
 
 int __init msm_thermal_device_init(void)
 {
+	/*
+	 * The temperature debug log (all tsens sensors, every 5 s) is not started: it is a
+	 * non-deferrable timer that only fills the kernel log and wakes an idle CPU. The work is
+	 * still initialised so the cancel in msm_thermal_dev_exit() stays valid.
+	 */
 	INIT_DELAYED_WORK(&temp_log_work, msm_therm_temp_log);
-	schedule_delayed_work(&temp_log_work, HZ*2);
 
 	return platform_driver_register(&msm_thermal_device_driver);
 }
