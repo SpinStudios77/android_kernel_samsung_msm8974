@@ -1249,6 +1249,15 @@ out_nomem:
 
 static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	struct shmem_inode_info *info = SHMEM_I(file->f_path.dentry->d_inode);
+
+	/* write-sealed: no shared writable mapping, now or via mprotect() later */
+	if ((info->seals & F_SEAL_WRITE) && (vma->vm_flags & VM_SHARED)) {
+		if (vma->vm_flags & VM_WRITE)
+			return -EPERM;
+		vma->vm_flags &= ~VM_MAYWRITE;
+	}
+
 	file_accessed(file);
 #ifdef CONFIG_TIMA_RKP
 	if (vma->vm_end - vma->vm_start) {
@@ -1685,8 +1694,20 @@ int shmem_add_seals(struct file *file, unsigned int seals)
 		goto unlock;
 	}
 
-	/* TODO: this is the place to actually apply seals to
-	 * file->f_mapping, but this was not backported yet */
+	/*
+	 * A write seal must not be added while the file is mapped shared and
+	 * writable: those mappings could keep modifying the contents. New
+	 * writable mappings are refused in shmem_mmap() once the seal is set.
+	 */
+	if ((seals & F_SEAL_WRITE) && !(info->seals & F_SEAL_WRITE)) {
+		if (mapping_writably_mapped(file->f_mapping)) {
+			error = -EBUSY;
+			goto unlock;
+		}
+		error = shmem_wait_for_pins(file->f_mapping);
+		if (error)
+			goto unlock;
+	}
 
 	info->seals |= seals;
 	error = 0;
@@ -2586,6 +2607,9 @@ SYSCALL_DEFINE2(memfd_create,
 	info = SHMEM_I(file->f_path.dentry->d_inode);
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags |= O_RDWR | O_LARGEFILE;
+	/* shmem inodes start with F_SEAL_SEAL; memfds may opt in to sealing */
+	if (flags & MFD_ALLOW_SEALING)
+		info->seals &= ~F_SEAL_SEAL;
 
 	fd_install(fd, file);
 	kfree(name);
