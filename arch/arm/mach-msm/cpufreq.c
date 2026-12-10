@@ -43,7 +43,7 @@
 #endif
 
 #define LOLZ_MIN_FREQ	268800
-#define LOLZ_MAX_FREQ	2265600
+#define LOLZ_MAX_FREQ	2496000
 
 #ifdef CONFIG_CPU_VOLTAGE_TABLE
 static struct cpufreq_frequency_table *dts_freq_table;
