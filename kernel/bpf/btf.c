@@ -809,17 +809,13 @@ static int btf_alloc_id(struct btf *btf)
 {
 	int id;
 
-idr_try_again:
-	idr_pre_get(&btf_idr, GFP_KERNEL);
-
+	idr_preload(GFP_KERNEL);
 	spin_lock_bh(&btf_idr_lock);
-	idr_get_new_above(&btf_idr, btf, 1, &id);
+	id = idr_alloc_cyclic(&btf_idr, btf, 1, INT_MAX, GFP_ATOMIC);
 	if (id > 0)
 		btf->id = id;
 	spin_unlock_bh(&btf_idr_lock);
-
-	if (id == -EAGAIN)
-		goto idr_try_again;
+	idr_preload_end();
 
 	if (WARN_ON_ONCE(!id))
 		return -ENOSPC;
