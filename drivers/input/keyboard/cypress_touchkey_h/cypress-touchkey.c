@@ -2185,6 +2185,10 @@ static int cypress_touchkey_suspend(struct device *dev)
 	struct cypress_touchkey_info *info = i2c_get_clientdata(client);
 	int ret = 0;
 
+	/* already off: a second suspend would unbalance the IRQ depth */
+	if (!info->enabled)
+		return 0;
+
 	info->is_powering_on = true;
 	disable_irq(info->irq);
 	if (info->pdata->gpio_led_en)
@@ -2199,6 +2203,14 @@ static int cypress_touchkey_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct cypress_touchkey_info *info = i2c_get_clientdata(client);
 	int ret = 0;
+
+	/*
+	 * Already on (probe powers the keys up, and doubletap2wake opens every
+	 * input device): powering up again would enable the IRQ twice.
+	 */
+	if (info->enabled)
+		return 0;
+
 	cypress_power_onoff(info, 1);
 	if (info->pdata->gpio_led_en)
 		cypress_touchkey_con_hw(info, true);
