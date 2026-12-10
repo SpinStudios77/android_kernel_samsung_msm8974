@@ -5497,27 +5497,6 @@ out:
 static int synaptics_rmi4_start_device(struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval = 0;
-#ifdef CONFIG_TOUCHSCREEN_DOUBLETAP2WAKE
-	bool prevent_sleep = (dt2w_switch > 0);
-
-  if (prevent_sleep) {
-  	pr_debug("Dt2W is enabled! Checking Dt2W status...\n");
-  	pr_debug("Dt2W : Reseting Dt2W status...\n");
-  if ((dt2w_switch = 1)) {
-  	dt2w_switch = 0;
-  	mdelay(50);
-  	dt2w_switch = 1;
-  }
-  if ((dt2w_switch = 2)) {
-  	dt2w_switch = 0;
-  	mdelay(50);
-  	dt2w_switch = 2;
-  }
-  if ((dt2w_switch = 0))
-  	dt2w_switch = 0;
-  	pr_debug("Dt2W : Dt2W status reset...\n");
-  }
-#endif
 	mutex_lock(&rmi4_data->rmi4_device_mutex);
 
 	if (!rmi4_data->touch_stopped) {
@@ -5559,25 +5538,6 @@ static int synaptics_rmi4_start_device(struct synaptics_rmi4_data *rmi4_data)
 
 out:
 	mutex_unlock(&rmi4_data->rmi4_device_mutex);
-#ifdef CONFIG_TOUCHSCREEN_DOUBLETAP2WAKE
-  if (prevent_sleep) {
-  	pr_debug("Dt2W is enabled! Checking Dt2W status to reset again...\n");
-  	pr_debug("Dt2W : Reseting Dt2W status...\n");
-  if ((dt2w_switch = 1)) {
-  	dt2w_switch = 0;
-  	mdelay(50);
-  	dt2w_switch = 1;
-  }
-  if ((dt2w_switch = 2)) {
-  	dt2w_switch = 0;
-  	mdelay(50);
-  	dt2w_switch = 2;
-  }
-  if ((dt2w_switch = 0))
-  	dt2w_switch = 0;
-  	pr_debug("Dt2W : Dt2W status reset...\n");
-  }
-#endif
 	return retval;
 }
 
