@@ -22,7 +22,7 @@
 #include <linux/input/mt.h>
 #include <linux/gpio.h>
 #include <linux/regulator/consumer.h>
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 #include <linux/powersuspend.h>
 #endif
 #include "synaptics_i2c_rmi.h"
@@ -88,7 +88,7 @@ static int synaptics_rmi4_start_device(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_init_exp_fn(struct synaptics_rmi4_data *rmi4_data);
 static void synaptics_rmi4_remove_exp_fn(struct synaptics_rmi4_data *rmi4_data);
 
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 static ssize_t synaptics_rmi4_full_pm_cycle_show(struct device *dev,
 		struct device_attribute *attr, char *buf);
 
@@ -184,7 +184,7 @@ static struct device_attribute attrs[] = {
 	__ATTR(global, (S_IRUGO | S_IWUSR | S_IWGRP),
 			synaptics_rmi4_global_show,
 			synaptics_rmi4_global_store),
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 	__ATTR(full_pm_cycle, (S_IRUGO | S_IWUSR | S_IWGRP),
 			synaptics_rmi4_full_pm_cycle_show,
 			synaptics_rmi4_full_pm_cycle_store),
@@ -445,7 +445,7 @@ static void synaptics_request_gpio(struct synaptics_rmi4_data *rmi4_data)
 	}
 }
 
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 static ssize_t synaptics_rmi4_full_pm_cycle_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -5106,7 +5106,7 @@ err_tsp_reboot:
 		goto err_led_reg;
 	}
 #endif
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 	rmi4_data->power_suspend.suspend = synaptics_rmi4_early_suspend;
 	rmi4_data->power_suspend.resume = synaptics_rmi4_late_resume;
 	register_power_suspend(&rmi4_data->power_suspend);
@@ -5236,7 +5236,7 @@ static int __devexit synaptics_rmi4_remove(struct i2c_client *client)
 	struct synaptics_rmi4_device_info *rmi;
 
 	rmi = &(rmi4_data->rmi4_mod_info);
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 	unregister_power_suspend(&rmi4_data->power_suspend);
 #endif
 #if defined(CONFIG_LEDS_CLASS) && defined(TOUCHKEY_ENABLE)
@@ -5625,7 +5625,7 @@ static void synaptics_rmi4_input_close(struct input_dev *dev)
 #endif
 
 #ifdef CONFIG_PM
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 #define synaptics_rmi4_suspend NULL
 #define synaptics_rmi4_resume NULL
 

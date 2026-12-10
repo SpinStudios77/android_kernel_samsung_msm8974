@@ -31,7 +31,13 @@
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
 
-#ifdef CONFIG_POWERSUSPEND
+/*
+ * SYNAPTICS_USE_POWERSUSPEND: LOLZ drives this sensor from powersuspend's
+ * early_suspend/late_resume. hlte uses the fb notifier instead (resume runs
+ * asynchronously so it doesn't delay screen-on); both paths at once would
+ * suspend and resume the sensor twice. Leave this undefined.
+ */
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 #include <linux/powersuspend.h>
 #endif
 
@@ -1113,7 +1119,7 @@ struct synaptics_rmi4_data {
 	struct mutex rmi4_reflash_mutex;
 	struct timer_list f51_finger_timer;
 
-#ifdef CONFIG_POWERSUSPEND
+#ifdef SYNAPTICS_USE_POWERSUSPEND
 	struct power_suspend power_suspend;
 #endif
 	const char *firmware_name;
