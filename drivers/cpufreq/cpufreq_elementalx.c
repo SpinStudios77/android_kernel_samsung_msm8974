@@ -1333,6 +1333,12 @@ static int __init cpufreq_gov_dbs_init(void)
 			sched_setscheduler_nocheck(pthread, SCHED_FIFO, &param);
 			get_task_struct(pthread);
 			per_cpu(up_task, i) = pthread;
+			/*
+			 * Start it so it waits in its loop (interruptible sleep). A never-woken
+			 * kthread stays in uninterruptible state, which counts in the load average
+			 * (+1 per CPU) while ElementalX isn't the active governor.
+			 */
+			wake_up_process(pthread);
 		}
 	}
 	return cpufreq_register_governor(&cpufreq_gov_elementalx);
