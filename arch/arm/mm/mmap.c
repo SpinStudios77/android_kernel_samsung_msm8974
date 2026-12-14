@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/personality.h>
 #include <linux/random.h>
+#include <linux/security.h>
 #include <asm/cachetype.h>
 
 static inline unsigned long COLOUR_ALIGN_DOWN(unsigned long addr,
@@ -221,8 +222,12 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 		addr = base + len;
 	}
 
-	/* make sure it can fit in the remaining address space */
-	if (addr > len) {
+	/*
+	 * make sure it can fit in the remaining address space, above mmap_min_addr: an address
+	 * below it is refused by the security check in do_mmap (-EPERM) instead of falling back to
+	 * the bottom-up search, which can still use the room above mmap_base.
+	 */
+	if (addr > len && addr - len >= mmap_min_addr) {
 		vma = find_vma(mm, addr-len);
 		if (!vma || addr <= vma->vm_start)
 			/* remember the address as a hint for next time */
@@ -255,7 +260,8 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 		addr = vma->vm_start - len;
 		if (do_align)
 			addr = COLOUR_ALIGN_DOWN(addr, pgoff);
-	} while (len < vma->vm_start);
+		/* stop above mmap_min_addr and fall back to bottom-up (see above) */
+	} while (len < vma->vm_start && addr >= mmap_min_addr);
 
 bottomup:
 	/*
