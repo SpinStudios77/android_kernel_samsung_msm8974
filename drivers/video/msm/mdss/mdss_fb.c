@@ -1289,6 +1289,53 @@ static int mdss_fb_blank_sub(int blank_mode, struct fb_info *info,
 	return ret;
 }
 
+/* Low-power doze (always-on display) on panels that support it; 0 = old behaviour */
+static bool mdss_fb_doze_lowpower = true;
+module_param_named(doze_lowpower, mdss_fb_doze_lowpower, bool, 0644);
+
+/**
+ * mdss_fb_doze_blank_mode() - maps Android's doze power modes for the panel.
+ *
+ * The HWC asks for FB_BLANK_NORMAL in DOZE and FB_BLANK_VSYNC_SUSPEND in
+ * DOZE_SUSPEND, which used to power the panel off. On a panel with a doze
+ * hook (panel_info.alpm_event) the panel now stays on and is marked as
+ * dozing, so a system suspend keeps it lit from its frame memory while the
+ * SoC sleeps (see samsung_doze_event()). Any other blank mode ends doze.
+ *
+ * @mfd: framebuffer data
+ * @blank_mode: the FB_BLANK_* mode userspace asked for
+ * @return the blank mode to apply
+ */
+static int mdss_fb_doze_blank_mode(struct msm_fb_data_type *mfd, int blank_mode)
+{
+	struct mdss_panel_data *pdata = dev_get_platdata(&mfd->pdev->dev);
+	struct mdss_panel_info *pinfo;
+	bool doze = blank_mode == FB_BLANK_NORMAL ||
+		    blank_mode == FB_BLANK_VSYNC_SUSPEND;
+
+	if (!pdata || !pdata->panel_info.alpm_event)
+		return blank_mode;
+	pinfo = &pdata->panel_info;
+
+	if (doze && mdss_fb_doze_lowpower) {
+		if (!pinfo->alpm_event(CHECK_CURRENT_STATUS))
+			pr_info("%s: doze %d: panel stays lit while suspended\n",
+				__func__, blank_mode);
+		pinfo->alpm_event(ALPM_MODE_ON);
+		if (mfd->panel_power_on)
+			pinfo->alpm_event(STORE_CURRENT_STATUS);
+		return FB_BLANK_UNBLANK;
+	}
+
+	if (pinfo->alpm_event(CHECK_CURRENT_STATUS) ||
+	    pinfo->alpm_event(CHECK_PREVIOUS_STATUS))
+		pr_info("%s: leaving doze (blank mode %d)\n", __func__,
+			blank_mode);
+	pinfo->alpm_event(CLEAR_MODE_STATUS);
+	/* Kill switch off: keep the panel on in doze, as Android expects */
+	return doze ? FB_BLANK_UNBLANK : blank_mode;
+}
+
 static int mdss_fb_blank(int blank_mode, struct fb_info *info)
 {
 	struct mdss_panel_data *pdata;
@@ -1334,6 +1381,7 @@ static int mdss_fb_blank(int blank_mode, struct fb_info *info)
 
 NEXT_STEP2:
 #endif
+	blank_mode = mdss_fb_doze_blank_mode(mfd, blank_mode);
 	mdss_fb_pan_idle(mfd);
 	if (mfd->op_enable == 0) {
 		if (blank_mode == FB_BLANK_UNBLANK)

@@ -561,6 +561,58 @@ u32 mdss_dsi_dcs_read(struct mdss_dsi_ctrl_pdata *ctrl,
 	return 0;
 }
 
+/**
+ * samsung_doze_event() - low-power doze (AOD) status for this panel.
+ *
+ * The command-mode panel keeps showing its frame memory on its own, so while
+ * Android dozes (always-on display) the SoC can suspend with the panel lit:
+ * a "blank" then keeps the panel rails and reset line, sends no display-off,
+ * and parks the DSI lanes in ULPS; the next unblank skips the power-up,
+ * reset and init sequence. The shared mdss code calls this through
+ * panel_info.alpm_event with the ALPM flags of mdss_panel.h:
+ * - ALPM_MODE_ON / MODE_OFF: request or end doze (current status)
+ * - CHECK_CURRENT_STATUS: whether doze is requested
+ * - CHECK_PREVIOUS_STATUS: whether the panel is actually in doze (lit, set up)
+ * - STORE_CURRENT_STATUS: the panel now matches the request
+ * - CLEAR_MODE_STATUS: forget both (a real power-off follows)
+ *
+ * @flag: one of the flags above
+ * @return the requested status for the CHECK_* flags, otherwise 0
+ */
+static u8 samsung_doze_event(u8 flag)
+{
+	static u8 current_status = MODE_OFF;
+	static u8 previous_status = MODE_OFF;
+	u8 ret = 0;
+
+	switch (flag) {
+	case ALPM_MODE_ON:
+		current_status = ALPM_MODE_ON;
+		break;
+	case MODE_OFF:
+		current_status = MODE_OFF;
+		break;
+	case CHECK_CURRENT_STATUS:
+		ret = current_status;
+		break;
+	case CHECK_PREVIOUS_STATUS:
+		ret = previous_status;
+		break;
+	case STORE_CURRENT_STATUS:
+		previous_status = current_status;
+		break;
+	case CLEAR_MODE_STATUS:
+		current_status = MODE_OFF;
+		previous_status = MODE_OFF;
+		break;
+	default:
+		break;
+	}
+	pr_debug("%s: flag %d current %d previous %d\n", __func__,
+		 flag, current_status, previous_status);
+	return ret;
+}
+
 void mdss_dsi_samsung_panel_reset(struct mdss_panel_data *pdata, int enable)
 {
 #if defined(CONFIG_FB_MSM_MDSS_MAGNA_OCTA_VIDEO_720P_PANEL)
@@ -571,6 +623,14 @@ void mdss_dsi_samsung_panel_reset(struct mdss_panel_data *pdata, int enable)
 	if (pdata == NULL) {
 		pr_err("%s: Invalid input data\n", __func__);
 		return;
+	}
+
+	/* Doze: the panel stays set up and lit, so leave its reset line alone */
+	if (pdata->panel_info.alpm_event) {
+		if (enable && pdata->panel_info.alpm_event(CHECK_PREVIOUS_STATUS))
+			return;
+		if (!enable && pdata->panel_info.alpm_event(CHECK_CURRENT_STATUS))
+			return;
 	}
 
 	ctrl_pdata = container_of(pdata, struct mdss_dsi_ctrl_pdata,
@@ -3009,6 +3069,7 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 {
 	struct mipi_panel_info *mipi;
 	struct mdss_dsi_ctrl_pdata *ctrl = NULL;
+	bool doze_resume;
 
 #if defined(CONFIG_DUAL_LCD)
 	msd.lcd_panel_cmds = 1;
@@ -3019,8 +3080,13 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 		return -EINVAL;
 	}
 
+	/* Resuming in doze (e.g. to redraw the clock): the screen stays "off" */
+	doze_resume = pdata->panel_info.alpm_event &&
+		      pdata->panel_info.alpm_event(CHECK_PREVIOUS_STATUS);
+
 #ifdef CONFIG_POWERSUSPEND
-	set_power_suspend_state_panel_hook(POWER_SUSPEND_INACTIVE); // Yank555.lu : add hook to handle powersuspend tasks (wakeup)
+	if (!doze_resume)
+		set_power_suspend_state_panel_hook(POWER_SUSPEND_INACTIVE); // Yank555.lu : add hook to handle powersuspend tasks (wakeup)
 #endif
 
 	ctrl = container_of(pdata, struct mdss_dsi_ctrl_pdata,
@@ -3060,7 +3126,11 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 	pr_info("%s:ldi_fps register value = 0x%x\n", __func__, current_ldi_fps);
 #endif
 
-	mipi_samsung_disp_send_cmd(PANEL_READY_TO_ON, true);
+	/* Resuming in doze: the panel kept running, so no init sequence */
+	if (doze_resume)
+		pr_info("%s: doze resume, panel already on\n", __func__);
+	else
+		mipi_samsung_disp_send_cmd(PANEL_READY_TO_ON, true);
 
 	/* Recovery Mode : Set some default brightness */
 	if (msd.dstat.recovery_boot_mode) {
@@ -3134,8 +3204,14 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 	}
 #endif
 #ifdef CONFIG_STATE_NOTIFIER
-	state_resume();
+	if (!doze_resume)
+		state_resume();
 #endif
+
+	/* A panel turned on while doze is requested is now dozing */
+	if (pdata->panel_info.alpm_event &&
+	    pdata->panel_info.alpm_event(CHECK_CURRENT_STATUS))
+		pdata->panel_info.alpm_event(STORE_CURRENT_STATUS);
 
 	return 0;
 }
@@ -3178,7 +3254,12 @@ static int mdss_dsi_panel_off(struct mdss_panel_data *pdata)
 	msd.mfd->resume_state = MIPI_SUSPEND_STATE;
 	ctrl->dsi_err_cnt = 0;
 
-	mipi_samsung_disp_send_cmd(PANEL_DISP_OFF, true);
+	/* Suspending in doze: keep the panel showing its frame memory */
+	if (pdata->panel_info.alpm_event &&
+	    pdata->panel_info.alpm_event(CHECK_CURRENT_STATUS))
+		pr_info("%s: doze, panel left on\n", __func__);
+	else
+		mipi_samsung_disp_send_cmd(PANEL_DISP_OFF, true);
 
 	pr_info("mdss_dsi_panel_off --\n");
 
@@ -4648,6 +4729,8 @@ int mdss_dsi_panel_init(struct device_node *node, struct mdss_dsi_ctrl_pdata *ct
 	ctrl_pdata->off = mdss_dsi_panel_off;
 	ctrl_pdata->bl_fnc = mdss_dsi_panel_bl_ctrl;
 	ctrl_pdata->panel_reset = mdss_dsi_samsung_panel_reset;
+	/* Low-power doze (AOD), see samsung_doze_event() */
+	ctrl_pdata->panel_data.panel_info.alpm_event = samsung_doze_event;
 	ctrl_pdata->registered = mdss_dsi_panel_registered;
 	ctrl_pdata->dimming_init = mdss_dsi_panel_dimming_init;
 	ctrl_pdata->event_handler = samsung_dsi_panel_event_handler;
