@@ -470,7 +470,7 @@ static int max77803_get_input_current(struct max77803_charger_data *charger)
 	}
 	get_current = reg_data * charger->input_curr_limit_step;
 
-	pr_info("%s: get input current: %dmA\n", __func__, get_current);
+	pr_debug("%s: get input current: %dmA\n", __func__, get_current);
 	return get_current;
 }
 
@@ -841,6 +841,63 @@ static int max77803_get_health_state(struct max77803_charger_data *charger)
 	return state;
 }
 
+static u8 max77803_get_float_voltage_data(int float_voltage);
+
+/**
+ * max77803_get_float_voltage - reads the charge termination (float) voltage from CHG_CNFG_04.
+ * @charger: charger data
+ *
+ * The inverse of max77803_get_float_voltage_data(). Used by the battery driver's swelling
+ * check (POWER_SUPPLY_PROP_VOLTAGE_MAX), which compares it with the voltage it wants.
+ *
+ * Return: the float voltage in mV.
+ */
+static int max77803_get_float_voltage(struct max77803_charger_data *charger)
+{
+	u8 reg_data = 0;
+
+	max77803_read_reg(charger->max77803->i2c, MAX77803_CHG_REG_CHG_CNFG_04, &reg_data);
+	reg_data = (reg_data & CHG_CNFG_04_CHG_CV_PRM_MASK) >> CHG_CNFG_04_CHG_CV_PRM_SHIFT;
+	switch (reg_data) {
+	case 0x1f:
+		return 4400;
+	case 0x1e:
+		return 4375;
+	case 0x1d:
+		return 4350;
+	case 0x1c:
+		return 4340;
+	default:
+		return reg_data * 25 + 3650;
+	}
+}
+
+/**
+ * max77803_set_float_voltage - programs the charge termination (float) voltage in CHG_CNFG_04.
+ * @charger: charger data
+ * @float_voltage: wanted float voltage in mV, 3650..4400; anything else is refused
+ *
+ * Lets the battery driver's swelling protection lower the float voltage while charging hot (and
+ * restore it), as it does on the other Samsung chargers; until now the request failed with
+ * -EINVAL and the battery kept charging to the full voltage.
+ */
+static void max77803_set_float_voltage(struct max77803_charger_data *charger,
+		int float_voltage)
+{
+	u8 reg_data;
+
+	if (float_voltage < 3650 || float_voltage > 4400) {
+		pr_err("%s: refusing float voltage %d mV\n", __func__, float_voltage);
+		return;
+	}
+	reg_data = max77803_get_float_voltage_data(float_voltage);
+	check_charger_unlock_state(charger);
+	max77803_update_reg(charger->max77803->i2c, MAX77803_CHG_REG_CHG_CNFG_04,
+			(reg_data << CHG_CNFG_04_CHG_CV_PRM_SHIFT),
+			CHG_CNFG_04_CHG_CV_PRM_MASK);
+	pr_info("%s: float voltage %d mV (0x%02x)\n", __func__, float_voltage, reg_data);
+}
+
 static int sec_chg_get_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
@@ -909,6 +966,9 @@ static int sec_chg_get_property(struct power_supply *psy,
 		val->intval = max77803_get_charge_voltage(charger);
 		break;
 #endif
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = max77803_get_float_voltage(charger);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1147,6 +1207,10 @@ static int sec_chg_set_property(struct power_supply *psy,
 		break;
 	}
 #endif
+	/* val->intval : float voltage in mV (battery swelling protection) */
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		max77803_set_float_voltage(charger, val->intval);
+		break;
 	default:
 		return -EINVAL;
 	}
