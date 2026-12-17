@@ -3019,7 +3019,6 @@ static int mdss_mdp_overlay_on(struct msm_fb_data_type *mfd)
 	int rc;
 	struct mdss_overlay_private *mdp5_data;
 	struct mdss_mdp_ctl *ctl = NULL;
-	struct mdss_panel_info *pinfo = mfd->panel_info;
 
 	if (!mfd)
 		return -ENODEV;
@@ -3039,9 +3038,17 @@ static int mdss_mdp_overlay_on(struct msm_fb_data_type *mfd)
 		mdp5_data->ctl = ctl;
 	}
 
+	/*
+	 * Start the overlay (MDP/VBIF hardware init + ctl start) on every
+	 * unblank, doze resume included. Samsung's ALPM code skipped it when
+	 * resuming from doze and left the start to the next frame, but that
+	 * frame's pipe setup and cleanup then ran on uninitialised VBIF
+	 * ("pipeN is not idle", "VBIF client not halting") and broke pipes on
+	 * each doze resume until none was left. The kickoff re-sends the frame
+	 * the panel already shows; the panel itself is not reset or re-inited.
+	 */
 	if (!mfd->panel_info->cont_splash_enabled &&
-		(mfd->panel_info->type != DTV_PANEL) &&
-		!(pinfo->alpm_event && pinfo->alpm_event(CHECK_PREVIOUS_STATUS))) {
+		(mfd->panel_info->type != DTV_PANEL)) {
 		rc = mdss_mdp_overlay_start(mfd);
 		if (!IS_ERR_VALUE(rc) &&
 			(mfd->panel_info->type != WRITEBACK_PANEL)) {
@@ -3070,15 +3077,12 @@ static int mdss_mdp_overlay_off(struct msm_fb_data_type *mfd)
 	struct mdss_overlay_private *mdp5_data;
 	struct mdss_mdp_mixer *mixer;
 	int need_cleanup;
-	struct mdss_panel_info *pinfo;
 
 	if (!mfd)
 		return -ENODEV;
 
 	if (mfd->key != MFD_KEY)
 		return -EINVAL;
-
-	pinfo = mfd->panel_info;
 
 	mdp5_data = mfd_to_mdp5_data(mfd);
 
@@ -3104,14 +3108,18 @@ static int mdss_mdp_overlay_off(struct msm_fb_data_type *mfd)
 	need_cleanup = !list_empty(&mdp5_data->pipes_cleanup);
 	mutex_unlock(&mdp5_data->list_lock);
 
+	/*
+	 * Always clean up released pipes before the ctl stops, doze included.
+	 * Samsung's ALPM code skipped it in doze, but then every suspend while
+	 * dozing powered the MDP down with released pipes still fetching; they
+	 * could never be halted again ("pipe is in bad state") and, after a few
+	 * hundred suspends, no pipe was left to show a new frame (stuck AOD).
+	 * The cleanup kickoff only re-sends the frame without the released
+	 * layers, i.e. what the panel already shows.
+	 */
 	if (need_cleanup) {
-		if (pinfo->alpm_event && pinfo->alpm_event(CHECK_CURRENT_STATUS)) {
-			pr_debug("[ALPM_DEBUG] %s, Skip cleanup pipes on fb%d\n",\
-				 __func__, mfd->index);
-		} else {
-			pr_debug("cleaning up pipes on fb%d\n", mfd->index);
-			mdss_mdp_overlay_kickoff(mfd, NULL);
-		}
+		pr_debug("cleaning up pipes on fb%d\n", mfd->index);
+		mdss_mdp_overlay_kickoff(mfd, NULL);
 	}
 
 	/*
