@@ -507,7 +507,7 @@ int set_sensor_position(struct ssp_data *data)
 	msg->buffer[1] = data->accel_position;
 	msg->buffer[2] = data->mag_position;
 
-	pr_info("[SSP] Sensor Posision A : %u, G : %u, M: %u\n",
+	pr_debug("[SSP] Sensor Posision A : %u, G : %u, M: %u\n",
 			data->accel_position, data->accel_position, data->mag_position);
 
 	iRet = ssp_spi_async(data, msg);

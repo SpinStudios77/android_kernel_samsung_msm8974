@@ -45,7 +45,7 @@ static void sec_fg_get_scaled_capacity(
 		0 : ((val->intval - fuelgauge->pdata->capacity_min) * 1000 /
 		(fuelgauge->capacity_max - fuelgauge->pdata->capacity_min));
 
-	dev_info(&fuelgauge->client->dev,
+	dev_dbg(&fuelgauge->client->dev,
 		"%s: scaled capacity (%d.%d)\n",
 		__func__, val->intval/10, val->intval%10);
 
@@ -160,7 +160,7 @@ static int sec_fg_get_property(struct power_supply *psy,
 		if (fuelgauge->pdata->bat_irq_gpio > 0) {
 			val->intval = !gpio_get_value(fuelgauge->pdata->bat_irq_gpio);
 			if (val->intval == 0) {
-				dev_info(&fuelgauge->client->dev, "%s:  Battery status(%d)\n",
+				dev_dbg(&fuelgauge->client->dev, "%s:  Battery status(%d)\n",
 					__func__, val->intval);
 			}
 		} else {

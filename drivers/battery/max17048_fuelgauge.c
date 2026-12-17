@@ -410,7 +410,7 @@ static int max17048_get_soc(struct i2c_client *client)
 		soc = (data[0] * 100) + (data[1] * 100 / 256);
 	}
 
-	dev_info(&client->dev,
+	dev_dbg(&client->dev,
 		"%s : raw capacity (%d), data(0x%04x)\n",
 		__func__, soc, (data[0]<<8) | data[1]);
 

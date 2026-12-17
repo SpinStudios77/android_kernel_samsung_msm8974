@@ -4116,7 +4116,7 @@ static ssize_t led_blink_store(struct device *dev, struct device_attribute *deva
 	u8 val = 0;
         int i,j;
 
-        printk(KERN_INFO "led_blink_store called\n");
+        pr_debug("led_blink_store called\n");
 	if (size < 7) {
 		printk(KERN_DEBUG "led_blink: Invlid input\n");
 		return size;

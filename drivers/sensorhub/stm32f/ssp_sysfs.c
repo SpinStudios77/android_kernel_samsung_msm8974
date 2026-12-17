@@ -71,7 +71,7 @@ static void enable_sensor(struct ssp_data *data,
 		uBuf[8] = batchOptions;
 
 		ret = send_instruction(data, ADD_SENSOR, iSensorType, uBuf, 9);
-		pr_info("[SSP], delay %d, timeout %d, flag=%d, ret%d",
+		pr_debug("[SSP], delay %d, timeout %d, flag=%d, ret%d",
 			dMsDelay, maxBatchReportLatency, uBuf[8], ret);
 		if (ret <= 0) {
 			uNewEnable =

@@ -553,7 +553,7 @@ static ssize_t hub_batt_adc_show(struct device *dev,
 	else
 		adc = prev_adc;
 
-	pr_info("[SSP]: %s: adc %d\n", __func__, adc);
+	pr_debug("[SSP]: %s: adc %d\n", __func__, adc);
 
 exit:
 	return sprintf(buf, "%d\n", adc);
@@ -578,7 +578,7 @@ static ssize_t hub_chg_adc_show(struct device *dev,
 	else
 		adc = prev_adc;
 
-	pr_info("[SSP]: %s: adc %d\n", __func__, adc);
+	pr_debug("[SSP]: %s: adc %d\n", __func__, adc);
 
 exit:
 	return sprintf(buf, "%d\n", adc);
@@ -605,7 +605,7 @@ static ssize_t hub_batt_temp_show(struct device *dev,
 			break;
 	}
 
-	pr_info("[SSP]: %s: adc %d\n", __func__, temp_table_batt[mid].temperature);
+	pr_debug("[SSP]: %s: adc %d\n", __func__, temp_table_batt[mid].temperature);
 
 	return sprintf(buf, "%d\n", temp_table_batt[mid].temperature);
 
@@ -632,7 +632,7 @@ static ssize_t hub_chg_temp_show(struct device *dev,
 			break;
 	}
 
-	pr_info("[SSP]: %s: adc %d\n", __func__, temp_table_chg[mid].temperature);
+	pr_debug("[SSP]: %s: adc %d\n", __func__, temp_table_chg[mid].temperature);
 	return sprintf(buf, "%d\n", temp_table_chg[mid].temperature);
 }
 

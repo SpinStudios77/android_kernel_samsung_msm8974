@@ -65,7 +65,7 @@
 
 
 #define ssp_dbg(dev, format, ...) do { \
-	printk(KERN_INFO dev, format, ##__VA_ARGS__); \
+	pr_debug(dev, format, ##__VA_ARGS__); \
 	} while (0)
 #else
 #define ssp_dbg(dev, format, ...)

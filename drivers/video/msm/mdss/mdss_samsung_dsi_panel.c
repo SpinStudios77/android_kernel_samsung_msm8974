@@ -1164,7 +1164,7 @@ static struct dsi_cmd get_elvss_control_set(int cd_idx)
 	int cmd_idx = 0;
 	char *payload;
 
-	pr_info("%s for SMART_ACL\n",__func__);
+	pr_debug("%s for SMART_ACL\n",__func__);
 
 	if (!elvss_map_table.size || !(cd_idx < elvss_map_table.size) ||
 			!smart_acl_elvss_map_table.size ||
@@ -1185,7 +1185,7 @@ static struct dsi_cmd get_elvss_control_set(int cd_idx)
 		elvss_lowtemp_cmds_list.cmd_desc[2].payload[2] = smart_acl_elvss_cmds_list.cmd_desc[cmd_idx].payload[2];
 #endif
 		elvss_control.cmd_desc = &(smart_acl_elvss_cmds_list.cmd_desc[cmd_idx]);
-		pr_info("ELVSS for SMART_ACL cd_idx=%d, cmd_idx=%d\n", cd_idx, cmd_idx);
+		pr_debug("ELVSS for SMART_ACL cd_idx=%d, cmd_idx=%d\n", cd_idx, cmd_idx);
 	} else {
 #if defined(CONFIG_FB_MSM_MDSS_MAGNA_OCTA_VIDEO_720P_PANEL)
 	if ((msd.id3 == EVT2_EA8061V_REV_D) || (msd.id3 == EVT2_EA8061V_REV_E) )
@@ -1197,7 +1197,7 @@ static struct dsi_cmd get_elvss_control_set(int cd_idx)
 		elvss_lowtemp_cmds_list.cmd_desc[2].payload[2] = elvss_cmds_list.cmd_desc[cmd_idx].payload[2];
 #endif
 		elvss_control.cmd_desc = &(elvss_cmds_list.cmd_desc[cmd_idx]);
-		pr_info("ELVSS for normal cd_idx=%d, cmd_idx=%d\n", cd_idx, cmd_idx);
+		pr_debug("ELVSS for normal cd_idx=%d, cmd_idx=%d\n", cd_idx, cmd_idx);
 	}
 
 	/*HBM off : B6H(ELVSS SET) 21st para <- default set : Get value in mdss_dsi_panel_dimming_init() */
@@ -1871,7 +1871,7 @@ static ssize_t mipi_samsung_backlight_store(struct device *dev,
 {
 	int bl_level = atoi(buf);
 
-	pr_info("%s : level (%d)\n",__func__,bl_level);
+	pr_debug("%s : level (%d)\n",__func__,bl_level);
 
 	msd.dstat.bright_level = bl_level;
 	mipi_samsung_disp_send_cmd(PANEL_BRIGHT_CTRL, true);

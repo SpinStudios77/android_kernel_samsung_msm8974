@@ -210,7 +210,7 @@ int vib_config_pwm_device(void)
 
 static void set_vibrator(struct ss_vib *vib)
 {
-	pr_info("[VIB]: %s, value[%d]\n", __func__, vib->state);
+	pr_debug("[VIB]: %s, value[%d]\n", __func__, vib->state);
 	if (vib->state) {
 		/*
 		 * Only switch the hardware on once: re-running the sequence while
@@ -340,12 +340,12 @@ static void vibrator_enable(struct timed_output_dev *dev, int value)
 				return;
 			}
 		}
-		pr_info("[VIB]: OFF\n");
+		pr_debug("[VIB]: OFF\n");
 		vib->state = 0;
 	} else {
 		if (value < (int)min_on_ms)
 			value = min_on_ms;
-		pr_info("[VIB]: ON, Duration : %d msec, intensity : %d\n",
+		pr_debug("[VIB]: ON, Duration : %d msec, intensity : %d\n",
 			value, vib->intensity);
 		vib->state = 1;
 		vib->timevalue = value;
