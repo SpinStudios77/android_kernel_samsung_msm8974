@@ -300,9 +300,22 @@ struct wacom_i2c {
 
 #ifdef CONFIG_FB
 	struct notifier_block fb_notif;
+	/* screen off or in AOD (doze): only S Pen gesture keys are reported */
 	bool fb_disabled;
 	/* enables the pen after unblank without holding up the display */
 	struct work_struct fb_resume_work;
+	/*
+	 * S Pen gestures with the screen off: with the pen out of its slot and a
+	 * gesture enabled, the digitizer stays on and its interrupts wake the system.
+	 */
+	struct mutex screen_off_lock;
+	bool irq_wake_enabled;
+	/* turned off after the pen rested in range with the screen off */
+	bool screen_off_parked;
+	/* jiffies of the last side-button activity while the screen is off */
+	unsigned long screen_off_active;
+	struct work_struct park_work;
+	struct wake_lock gesture_wake_lock;
 #endif
 };
 

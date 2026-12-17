@@ -819,9 +819,24 @@ static void handle_gestures(int x, int y, ktime_t end, struct wacom_i2c *wac_i2c
 	}
 }
 
+/* screen off: a pen resting in range this long without the side button parks the digitizer */
+#define WACOM_SCREEN_OFF_PARK_DELAY	(15 * HZ)
+
+/**
+ * wacom_i2c_coord() - reads one report from the digitizer and passes it on
+ * @wac_i2c: driver data
+ *
+ * With the screen on: soft keys, pen position, pressure, buttons and S Pen gesture keys.
+ * With the screen off or in AOD (fb_disabled): only S Pen gesture keys; positions are still
+ * tracked for the gesture detection. A wakelock then keeps the system up while the side
+ * button is in use, and a pen resting in range without it parks the digitizer.
+ *
+ * Return: 0, or -1 when the I2C read failed.
+ */
 int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 {
 	bool prox = false;
+	bool quiet = false;
 	int ret = 0;
 	u8 *data;
 	int rubber, stylus;
@@ -854,6 +869,10 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 		return -1;
 	}
 
+#ifdef CONFIG_FB
+	quiet = wac_i2c->fb_disabled;
+#endif
+
 #ifdef USE_WACOM_LCD_WORKAROUND
 	if ((data[0] >> 7 == 0) && wac_i2c->boot_done && (data[10] != 0) && (data[11] != 0)) {
 		wac_i2c->vsync = 2000000 * 1000 / (((data[10] << 8) | data[11]) + 1);
@@ -872,6 +891,9 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 #ifdef WACOM_USE_SOFTKEY
 		softkey = !!(data[5] & 0x80);
 		if (softkey) {
+			/* no Menu/Back from the pen with the screen off */
+			if (quiet)
+				return 0;
 			pressed = !!(data[5] & 0x40);
 			keycode = (data[5] & 0x30) >> 4;
 #ifdef USE_WACOM_BLOCK_KEYEVENT
@@ -915,6 +937,10 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 #endif
 
 			wac_i2c->pen_prox = 1;
+#ifdef CONFIG_FB
+			/* the park delay counts from the pen coming in range */
+			wac_i2c->screen_off_active = jiffies;
+#endif
 
 			if (data[0] & 0x40)
 				wac_i2c->tool = BTN_TOOL_RUBBER;
@@ -988,6 +1014,7 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 		y = y + tilt_offsetY[user_hand][screen_rotate];
 #endif
 		if (wacom_i2c_coord_range(wac_i2c, &x, &y)) {
+			if (!quiet) {
 			input_report_abs(wac_i2c->input_dev, ABS_X, x);
 			input_report_abs(wac_i2c->input_dev, ABS_Y, y);
 			input_report_abs(wac_i2c->input_dev,
@@ -1013,6 +1040,20 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 #endif
 */
 			input_sync(wac_i2c->input_dev);
+			}
+#ifdef CONFIG_FB
+			if (quiet) {
+				if (stylus || wac_i2c->side_pressed) {
+					/* a gesture is being drawn: stay awake for it */
+					wac_i2c->screen_off_active = jiffies;
+					wake_lock_timeout(&wac_i2c->gesture_wake_lock,
+							msecs_to_jiffies(500));
+				} else if (time_after(jiffies, wac_i2c->screen_off_active +
+						WACOM_SCREEN_OFF_PARK_DELAY)) {
+					schedule_work(&wac_i2c->park_work);
+				}
+			}
+#endif
 			wac_i2c->last_x = x;
 			wac_i2c->last_y = y;
 
@@ -1070,6 +1111,11 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 					input_report_key(wac_i2c->input_dev,
 							wac_i2c->gesture_key, 0);
 					input_sync(wac_i2c->input_dev);
+#ifdef CONFIG_FB
+					/* let Android read the key before the system sleeps */
+					if (quiet)
+						wake_lock_timeout(&wac_i2c->gesture_wake_lock, HZ);
+#endif
 				}
 			}
 
@@ -1097,7 +1143,12 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 		else
 #endif
 */
-		if (wac_i2c->pen_prox) {
+		/* with the screen off Android never saw the pen: nothing to release */
+		if (wac_i2c->pen_prox && quiet) {
+			dev_info(&wac_i2c->client->dev,
+					"%s: is out\n",
+					__func__);
+		} else if (wac_i2c->pen_prox) {
 			/* input_report_abs(wac->input_dev,
 			   ABS_X, x); */
 			/* input_report_abs(wac->input_dev,

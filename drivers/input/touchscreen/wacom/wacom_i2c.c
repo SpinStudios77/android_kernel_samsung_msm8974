@@ -176,6 +176,125 @@ static void wacom_i2c_disable(struct wacom_i2c *wac_i2c)
 	}
 }
 
+#ifdef CONFIG_FB
+/**
+ * wacom_screen_off_gestures_wanted() - whether the digitizer should stay on with the screen off
+ * @wac_i2c: driver data
+ *
+ * Return: true when at least one S Pen gesture is enabled, the pen is out of its slot and the
+ * digitizer was not parked because the pen rested in range.
+ */
+static bool wacom_screen_off_gestures_wanted(struct wacom_i2c *wac_i2c)
+{
+	if (wac_i2c->init_fail || !wac_i2c->enabled_gestures || wac_i2c->screen_off_parked)
+		return false;
+#ifdef WACOM_PEN_DETECT
+	if (wac_i2c->pen_insert)
+		return false;
+#endif
+	return true;
+}
+
+/**
+ * wacom_set_irq_wake() - lets the digitizer interrupts wake the system from suspend, or not
+ * @wac_i2c: driver data
+ * @on: true to make the coordinate (and pen detect) interrupts wakeup sources
+ *
+ * Keeps enable_irq_wake() and disable_irq_wake() balanced.
+ *
+ * Return: nothing.
+ */
+static void wacom_set_irq_wake(struct wacom_i2c *wac_i2c, bool on)
+{
+	if (on == wac_i2c->irq_wake_enabled)
+		return;
+	if (on) {
+		enable_irq_wake(wac_i2c->irq);
+#ifdef WACOM_PDCT_WORK_AROUND
+		enable_irq_wake(wac_i2c->irq_pdct);
+#endif
+	} else {
+		disable_irq_wake(wac_i2c->irq);
+#ifdef WACOM_PDCT_WORK_AROUND
+		disable_irq_wake(wac_i2c->irq_pdct);
+#endif
+	}
+	wac_i2c->irq_wake_enabled = on;
+}
+
+/**
+ * wacom_screen_off_update() - with the screen off or in AOD, keeps the digitizer on for S Pen
+ * gestures when they are wanted, and powers it off otherwise
+ * @wac_i2c: driver data
+ *
+ * Called on each screen-off/doze blank event, on pen insert/remove, when the gesture mask
+ * changes and when the pen rested in range. Does nothing with the screen on, and nothing
+ * either when the wanted state is already set, so the AOD's repeated doze events cost
+ * nothing.
+ *
+ * Return: nothing.
+ */
+static void wacom_screen_off_update(struct wacom_i2c *wac_i2c)
+{
+	mutex_lock(&wac_i2c->screen_off_lock);
+	if (wac_i2c->fb_disabled) {
+		if (wacom_screen_off_gestures_wanted(wac_i2c)) {
+			if (!wac_i2c->power_enable) {
+				dev_info(&wac_i2c->client->dev,
+					"%s: digitizer on for S Pen gestures\n", __func__);
+				wacom_i2c_enable(wac_i2c);
+			}
+			wac_i2c->screen_off_active = jiffies;
+			wacom_set_irq_wake(wac_i2c, true);
+		} else {
+			wacom_set_irq_wake(wac_i2c, false);
+			if (wac_i2c->power_enable)
+				dev_info(&wac_i2c->client->dev,
+					"%s: digitizer off\n", __func__);
+			wacom_i2c_disable(wac_i2c);
+		}
+	}
+	mutex_unlock(&wac_i2c->screen_off_lock);
+}
+
+/**
+ * wacom_park_work() - turns the digitizer off when the pen rested in range with the screen off
+ * @work: the park_work member of struct wacom_i2c
+ *
+ * A pen lying on the screen keeps reporting hover positions, and each report would wake the
+ * system. Parked, the digitizer stays off until the screen turns on, the pen goes in or out of
+ * its slot, or the gesture settings change.
+ *
+ * Return: nothing.
+ */
+static void wacom_park_work(struct work_struct *work)
+{
+	struct wacom_i2c *wac_i2c = container_of(work, struct wacom_i2c, park_work);
+
+	dev_info(&wac_i2c->client->dev,
+		"%s: pen rested in range with the screen off\n", __func__);
+	mutex_lock(&wac_i2c->screen_off_lock);
+	wac_i2c->screen_off_parked = true;
+	mutex_unlock(&wac_i2c->screen_off_lock);
+	wacom_screen_off_update(wac_i2c);
+}
+
+/**
+ * wacom_screen_off_rearm() - clears the parked state after a pen or settings change and
+ * re-evaluates the screen-off state
+ * @wac_i2c: driver data
+ *
+ * Return: nothing.
+ */
+static void wacom_screen_off_rearm(struct wacom_i2c *wac_i2c)
+{
+	mutex_lock(&wac_i2c->screen_off_lock);
+	wac_i2c->screen_off_parked = false;
+	mutex_unlock(&wac_i2c->screen_off_lock);
+	wacom_screen_off_update(wac_i2c);
+}
+#endif
+
 static irqreturn_t wacom_interrupt(int irq, void *dev_id)
 {
 	struct wacom_i2c *wac_i2c = dev_id;
@@ -212,6 +331,16 @@ static irqreturn_t wacom_interrupt_pdct(int irq, void *dev_id)
 #endif
 
 #ifdef WACOM_PEN_DETECT
+/**
+ * pen_insert_work() - handles the pen going into or out of its slot
+ * @work: the pen_insert_dwork member of struct wacom_i2c
+ *
+ * Taking the pen out wakes the screen (KEY_WAKEUP). With battery saving mode the digitizer is
+ * off while the pen is in its slot. With the screen off, the digitizer is kept on for S Pen
+ * gestures while the pen is out, and turned off when it goes back in.
+ *
+ * Return: nothing.
+ */
 static void pen_insert_work(struct work_struct *work)
 {
 	struct wacom_i2c *wac_i2c =
@@ -242,6 +371,9 @@ static void pen_insert_work(struct work_struct *work)
 #endif
 		wacom_i2c_enable(wac_i2c);
 	}
+#endif
+#ifdef CONFIG_FB
+	wacom_screen_off_rearm(wac_i2c);
 #endif
 }
 
@@ -587,20 +719,36 @@ static ssize_t epen_gestures_show(struct device *dev,
 	return sprintf(buf, "%d\n", wac_i2c->enabled_gestures);
 }
 
+/**
+ * epen_gestures_store() - sets which S Pen gestures are enabled (sysfs epen_gestures)
+ * @dev: the sec_epen device
+ * @attr: the attribute
+ * @buf: the bit mask as text: bit n enables key 0x2f1 + n (swipe up, down, left, right, long
+ *       press), as written by the Lineage touch HAL
+ * @count: length of buf
+ *
+ * With the screen off, the digitizer is turned on or off to match the new mask.
+ *
+ * Return: count.
+ */
 static ssize_t epen_gestures_store(struct device *dev,
 				   struct device_attribute *attr, const char *buf,
 				   size_t count)
 {
 	struct wacom_i2c *wac_i2c = dev_get_drvdata(dev);
-	int val;
+	int val = 0;
 
-	sscanf(buf, "%d", &val);
+	if (sscanf(buf, "%d", &val) != 1)
+		return -EINVAL;
 
 	wac_i2c->enabled_gestures = val;
 
 	dev_info(&wac_i2c->client->dev,
 			"%s: enabled_gestures=%d\n", __func__, val);
 
+#ifdef CONFIG_FB
+	wacom_screen_off_rearm(wac_i2c);
+#endif
 	return count;
 }
 
@@ -1385,6 +1533,9 @@ static int wacom_i2c_remove(struct i2c_client *client)
 #ifdef CONFIG_FB
 	fb_unregister_client(&wac_i2c->fb_notif);
 	cancel_work_sync(&wac_i2c->fb_resume_work);
+	cancel_work_sync(&wac_i2c->park_work);
+	wacom_set_irq_wake(wac_i2c, false);
+	wake_lock_destroy(&wac_i2c->gesture_wake_lock);
 #endif
 
 	kfree(wac_i2c);
@@ -1593,6 +1744,12 @@ static int wacom_i2c_probe(struct i2c_client *client,
 #if defined(CONFIG_SEC_LT03_PROJECT) || defined(CONFIG_SEC_VIENNA_PROJECT)
 	mutex_init(&wac_i2c->irq_lock);
 #endif
+#ifdef CONFIG_FB
+	/* before the pen detect work and the interrupts can use them */
+	mutex_init(&wac_i2c->screen_off_lock);
+	INIT_WORK(&wac_i2c->park_work, wacom_park_work);
+	wake_lock_init(&wac_i2c->gesture_wake_lock, WAKE_LOCK_SUSPEND, "wacom_gesture");
+#endif
 
 	INIT_DELAYED_WORK(&wac_i2c->resume_work, wacom_i2c_resume_work);
 
@@ -1759,6 +1916,11 @@ err_input_allocate_device:
 	cancel_delayed_work_sync(&wac_i2c->work_wacom_reset);
 #endif
 	wac_i2c->wac_pdata->wacom_stop(wac_i2c);
+#ifdef CONFIG_FB
+	cancel_work_sync(&wac_i2c->park_work);
+	wake_lock_destroy(&wac_i2c->gesture_wake_lock);
+	mutex_destroy(&wac_i2c->screen_off_lock);
+#endif
 	mutex_destroy(&wac_i2c->lock);
 err_wacom_i2c_bootloader_ver:
 #if defined(CONFIG_SEC_H_PROJECT) || defined(CONFIG_SEC_FRESCO_PROJECT)
@@ -1788,6 +1950,47 @@ static void wacom_i2c_fb_resume_work(struct work_struct *work)
 	wacom_i2c_enable(wac_i2c);
 }
 
+/**
+ * wacom_enter_screen_off() - switches the driver to its screen-off state
+ * @wac_i2c: driver data
+ *
+ * Releases a pen Android still sees (hovering or touching) and sets fb_disabled, from which
+ * on wacom_i2c_coord() only reports S Pen gesture keys. The coordinate interrupt is held off
+ * meanwhile so that no report is half done. Called with screen_off_lock held.
+ *
+ * Return: nothing.
+ */
+static void wacom_enter_screen_off(struct wacom_i2c *wac_i2c)
+{
+	if (!wac_i2c->power_enable) {
+		wac_i2c->fb_disabled = true;
+		return;
+	}
+	wacom_enable_irq(wac_i2c, false);
+	if (wac_i2c->pen_prox || wac_i2c->pen_pressed || wac_i2c->side_pressed) {
+		forced_release(wac_i2c);
+#ifdef WACOM_PDCT_WORK_AROUND
+		/* forced_release() assumes the pen left; it may still be in range */
+		wac_i2c->pen_pdct = gpio_get_value(wac_i2c->wac_pdata->gpio_pen_pdct);
+#endif
+	}
+	wac_i2c->fb_disabled = true;
+	wacom_enable_irq(wac_i2c, true);
+}
+
+/**
+ * fb_notifier_callback() - follows the screen state
+ * @self: the fb_notif member of struct wacom_i2c
+ * @event: the framebuffer event; only FB_EVENT_BLANK is handled
+ * @data: the struct fb_event, whose data points to the requested blank mode
+ *
+ * UNBLANK: normal pen input (the digitizer is powered up asynchronously). POWERDOWN and the
+ * AOD's doze modes (NORMAL, VSYNC_SUSPEND): the screen is off for the pen too; the digitizer
+ * stays on only for S Pen gestures (pen out of its slot, a gesture enabled), else it is
+ * powered off. It used to stay fully on in AOD, even with the pen in its slot.
+ *
+ * Return: 0.
+ */
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -1798,17 +2001,25 @@ static int fb_notifier_callback(struct notifier_block *self,
 		int *blank = evdata->data;
 		switch (*blank) {
 		case FB_BLANK_UNBLANK:
-		case FB_BLANK_NORMAL:
-		case FB_BLANK_VSYNC_SUSPEND:
-		case FB_BLANK_HSYNC_SUSPEND:
+			mutex_lock(&wac_i2c->screen_off_lock);
 			wac_i2c->fb_disabled = false;
+			wac_i2c->screen_off_parked = false;
+			wacom_set_irq_wake(wac_i2c, false);
+			mutex_unlock(&wac_i2c->screen_off_lock);
+			wake_unlock(&wac_i2c->gesture_wake_lock);
 			schedule_work(&wac_i2c->fb_resume_work);
 			break;
+		case FB_BLANK_NORMAL:		/* AOD: doze */
+		case FB_BLANK_VSYNC_SUSPEND:	/* AOD: doze, the SoC may sleep */
+		case FB_BLANK_HSYNC_SUSPEND:
 		case FB_BLANK_POWERDOWN:
-			wac_i2c->fb_disabled = true;
-			/* an enable still in flight must finish before the digitizer is disabled */
+			/* an enable still in flight must finish before the digitizer is switched */
 			flush_work(&wac_i2c->fb_resume_work);
-			wacom_i2c_disable(wac_i2c);
+			mutex_lock(&wac_i2c->screen_off_lock);
+			if (!wac_i2c->fb_disabled)
+				wacom_enter_screen_off(wac_i2c);
+			mutex_unlock(&wac_i2c->screen_off_lock);
+			wacom_screen_off_update(wac_i2c);
 			break;
 		default:
 			/* Don't handle what we don't understand */
