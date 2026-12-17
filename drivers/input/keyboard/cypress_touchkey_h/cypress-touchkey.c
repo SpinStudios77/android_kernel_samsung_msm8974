@@ -2317,6 +2317,18 @@ static void cypress_touchkey_fb_resume_work(struct work_struct *work)
 	cypress_touchkey_resume(&info->client->dev);
 }
 
+/**
+ * fb_notifier_callback() - powers the touch keys up or down with the screen state
+ * @self: the fb_notif member of struct cypress_touchkey_info
+ * @event: the framebuffer event; only FB_EVENT_BLANK is handled
+ * @data: the struct fb_event, whose data points to the requested blank mode
+ *
+ * UNBLANK powers the keys up (asynchronously). POWERDOWN and the AOD's doze modes
+ * (NORMAL, VSYNC_SUSPEND) power them down: in AOD the keys and their LED supply
+ * used to stay on. cypress_touchkey_suspend() ignores repeated calls.
+ *
+ * Return: 0.
+ */
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -2328,11 +2340,11 @@ static int fb_notifier_callback(struct notifier_block *self,
 		int *blank = evdata->data;
 		switch (*blank) {
 		case FB_BLANK_UNBLANK:
-		case FB_BLANK_NORMAL:
-		case FB_BLANK_VSYNC_SUSPEND:
-		case FB_BLANK_HSYNC_SUSPEND:
 			schedule_work(&info->fb_resume_work);
 			break;
+		case FB_BLANK_NORMAL:		/* AOD: doze */
+		case FB_BLANK_VSYNC_SUSPEND:	/* AOD: doze, the SoC may sleep */
+		case FB_BLANK_HSYNC_SUSPEND:
 		case FB_BLANK_POWERDOWN:
 			/* a resume still in flight must finish before the keys are powered down */
 			flush_work(&info->fb_resume_work);

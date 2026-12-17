@@ -29,7 +29,7 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/input.h>
-#include <linux/lcd_notify.h>
+#include <linux/fb.h>
 #include <linux/hrtimer.h>
 #include <asm-generic/cputime.h>
 #include <linux/wakelock.h>
@@ -61,7 +61,7 @@ static unsigned long long tap_time_pre = 0;
 static int touch_x = 0, touch_y = 0, touch_nr = 0, x_pre = 0, y_pre = 0;
 static bool touch_x_called = false, touch_y_called = false, touch_cnt = true;
 static bool scr_suspended = false, exec_count = true;
-static struct notifier_block dt2w_lcd_notif;
+static struct notifier_block dt2w_fb_notif;
 static struct input_dev * doubletap2wake_pwrdev;
 static DEFINE_MUTEX(pwrkeyworklock);
 static struct workqueue_struct *dt2w_input_wq;
@@ -278,14 +278,35 @@ static struct input_handler dt2w_input_handler = {
 	.id_table	= dt2w_ids,
 };
 
-static int lcd_notifier_callback(struct notifier_block *this,
+/**
+ * dt2w_fb_notifier_callback() - arms double tap to wake whenever the screen is not fully on
+ * @this: dt2w_fb_notif
+ * @event: the framebuffer event; only FB_EVENT_BLANK is handled
+ * @data: the struct fb_event, whose data points to the requested blank mode
+ *
+ * Follows the requested blank mode rather than the panel power (the LCD notifier
+ * used before): the AOD keeps the panel lit and powers it on again at each redraw,
+ * so the LCD events disarmed double tap in AOD. UNBLANK disarms it; POWERDOWN and
+ * the AOD's doze modes (NORMAL, VSYNC_SUSPEND) arm it.
+ *
+ * Return: 0.
+ */
+static int dt2w_fb_notifier_callback(struct notifier_block *this,
 				unsigned long event, void *data)
 {
-	switch (event) {
-	case LCD_EVENT_ON_END:
+	struct fb_event *evdata = data;
+
+	if (event != FB_EVENT_BLANK || !evdata || !evdata->data)
+		return 0;
+
+	switch (*(int *)evdata->data) {
+	case FB_BLANK_UNBLANK:
 		scr_suspended = false;
 		break;
-	case LCD_EVENT_OFF_END:
+	case FB_BLANK_NORMAL:
+	case FB_BLANK_VSYNC_SUSPEND:
+	case FB_BLANK_HSYNC_SUSPEND:
+	case FB_BLANK_POWERDOWN:
 		scr_suspended = true;
 		break;
 	default:
@@ -359,9 +380,9 @@ static int __init doubletap2wake_init(void)
 		
 	wake_lock_init(&dt2w_wakelock, WAKE_LOCK_SUSPEND, "dt2w_wakelock");
 
-	dt2w_lcd_notif.notifier_call = lcd_notifier_callback;
-	if (lcd_register_client(&dt2w_lcd_notif) != 0) {
-		pr_err("%s: Failed to register lcd callback\n", __func__);
+	dt2w_fb_notif.notifier_call = dt2w_fb_notifier_callback;
+	if (fb_register_client(&dt2w_fb_notif) != 0) {
+		pr_err("%s: Failed to register fb callback\n", __func__);
 	}
 
 	android_touch_kobj = kobject_create_and_add("android_touch", NULL) ;
@@ -385,7 +406,7 @@ err_alloc_dev:
 static void __exit doubletap2wake_exit(void)
 {
 	kobject_del(android_touch_kobj);
-	lcd_unregister_client(&dt2w_lcd_notif);
+	fb_unregister_client(&dt2w_fb_notif);
 	input_unregister_handler(&dt2w_input_handler);
 	destroy_workqueue(dt2w_input_wq);
 	input_unregister_device(doubletap2wake_pwrdev);
