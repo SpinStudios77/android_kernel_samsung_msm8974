@@ -52,6 +52,13 @@
 #include <mach/iommu_domains.h>
 #include <mach/msm_memtypes.h>
 
+#ifdef CONFIG_STATE_NOTIFIER
+#include <linux/state_notifier.h>
+#endif
+#ifdef CONFIG_POWERSUSPEND
+#include <linux/powersuspend.h>
+#endif
+
 #include "mdss_fb.h"
 #include "mdss_mdp.h"
 #include "mdss_mdp_splash_logo.h"
@@ -1328,9 +1335,25 @@ static int mdss_fb_doze_blank_mode(struct msm_fb_data_type *mfd, int blank_mode)
 	}
 
 	if (pinfo->alpm_event(CHECK_CURRENT_STATUS) ||
-	    pinfo->alpm_event(CHECK_PREVIOUS_STATUS))
+	    pinfo->alpm_event(CHECK_PREVIOUS_STATUS)) {
 		pr_info("%s: leaving doze (blank mode %d)\n", __func__,
 			blank_mode);
+		/*
+		 * Doze -> on with the panel still lit: mdss_dsi_panel_on() won't
+		 * run, so tell the screen-state listeners the screen is on here.
+		 * A suspend in doze marked the screen off (panel_off), and the
+		 * Adreno governor then kept the GPU at its lowest clock with the
+		 * screen on until the next real off -> on.
+		 */
+		if (blank_mode == FB_BLANK_UNBLANK && mfd->panel_power_on) {
+#ifdef CONFIG_STATE_NOTIFIER
+			state_resume();
+#endif
+#ifdef CONFIG_POWERSUSPEND
+			set_power_suspend_state_panel_hook(POWER_SUSPEND_INACTIVE);
+#endif
+		}
+	}
 	pinfo->alpm_event(CLEAR_MODE_STATUS);
 	/* Kill switch off: keep the panel on in doze, as Android expects */
 	return doze ? FB_BLANK_UNBLANK : blank_mode;
