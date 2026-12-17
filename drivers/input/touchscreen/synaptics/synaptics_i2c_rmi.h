@@ -1244,6 +1244,8 @@ struct synaptics_rmi4_data {
 	struct notifier_block fb_notif;
 	/* resumes the sensor after unblank without holding up the display */
 	struct work_struct fb_resume_work;
+	/* screen off or in AOD (doze): the sensor stays stopped across system resumes */
+	bool fb_blanked;
 #endif
 
 	int (*i2c_read)(struct synaptics_rmi4_data *pdata, unsigned short addr,

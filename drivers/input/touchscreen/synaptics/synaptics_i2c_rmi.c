@@ -5749,6 +5749,17 @@ static void synaptics_rmi4_fb_resume_work(struct work_struct *work)
 	synaptics_rmi4_resume(&rmi4_data->i2c_client->dev);
 }
 
+/**
+ * fb_notifier_callback() - starts or stops the touchscreen with the screen state
+ * @self: the fb_notif member of struct synaptics_rmi4_data
+ * @event: the framebuffer event; only FB_EVENT_BLANK is handled
+ * @data: the struct fb_event, whose data points to the requested blank mode
+ *
+ * UNBLANK starts the sensor (asynchronously); POWERDOWN and the AOD's doze modes
+ * (NORMAL, VSYNC_SUSPEND) stop it once.
+ *
+ * Return: 0.
+ */
 static int fb_notifier_callback(struct notifier_block *self,
 				unsigned long event, void *data)
 {
@@ -5760,12 +5771,21 @@ static int fb_notifier_callback(struct notifier_block *self,
 		int *blank = evdata->data;
 		switch (*blank) {
 		case FB_BLANK_UNBLANK:
-		case FB_BLANK_NORMAL:
-		case FB_BLANK_VSYNC_SUSPEND:
-		case FB_BLANK_HSYNC_SUSPEND:
+			rmi4_data->fb_blanked = false;
 			schedule_work(&rmi4_data->fb_resume_work);
 			break;
+		case FB_BLANK_NORMAL:		/* AOD: doze */
+		case FB_BLANK_VSYNC_SUSPEND:	/* AOD: doze, the SoC may sleep */
+		case FB_BLANK_HSYNC_SUSPEND:
 		case FB_BLANK_POWERDOWN:
+			/*
+			 * The AOD is a screen-off state too: stop the sensor (or leave it
+			 * to doubletap2wake) instead of running it at full power. The AOD
+			 * sends these modes again at each redraw; only the first counts.
+			 */
+			if (rmi4_data->fb_blanked)
+				break;
+			rmi4_data->fb_blanked = true;
 			/* a resume still in flight must finish before the sensor is stopped */
 			flush_work(&rmi4_data->fb_resume_work);
 			synaptics_rmi4_suspend(&rmi4_data->i2c_client->dev);
@@ -5778,11 +5798,54 @@ static int fb_notifier_callback(struct notifier_block *self,
 
 	return 0;
 }
+
+/**
+ * synaptics_rmi4_pm_suspend() - system suspend callback
+ * @dev: the touchscreen's i2c device
+ *
+ * With the screen off or in AOD the blank notifier already stopped the sensor (or
+ * doubletap2wake keeps it running on purpose), so there is nothing left to do.
+ *
+ * Return: 0.
+ */
+static int synaptics_rmi4_pm_suspend(struct device *dev)
+{
+	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
+
+	if (rmi4_data->fb_blanked)
+		return 0;
+	return synaptics_rmi4_suspend(dev);
+}
+
+/**
+ * synaptics_rmi4_pm_resume() - system resume callback
+ * @dev: the touchscreen's i2c device
+ *
+ * A system resume with the screen off or in AOD (a wakeup alarm, a network
+ * packet...) leaves the sensor as the blank notifier set it. Starting it here
+ * powered the touchscreen at every wakeup in standby and kept it on until the
+ * next suspend, adding a 100 ms reset wait to each resume.
+ *
+ * Return: 0.
+ */
+static int synaptics_rmi4_pm_resume(struct device *dev)
+{
+	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
+
+	if (rmi4_data->fb_blanked)
+		return 0;
+	return synaptics_rmi4_resume(dev);
+}
 #endif
 
 static const struct dev_pm_ops synaptics_rmi4_dev_pm_ops = {
+#ifdef CONFIG_FB
+	.suspend = synaptics_rmi4_pm_suspend,
+	.resume  = synaptics_rmi4_pm_resume,
+#else
 	.suspend = synaptics_rmi4_suspend,
 	.resume  = synaptics_rmi4_resume,
+#endif
 };
 #endif
 
