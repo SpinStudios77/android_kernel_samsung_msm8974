@@ -83,8 +83,14 @@ int		audit_ever_enabled;
 
 EXPORT_SYMBOL_GPL(audit_enabled);
 
-/* Default state when kernel boots without any parameters. */
-static int	audit_default = 1;
+/*
+ * Default state when kernel boots without any parameters. Off, as upstream: when on, every task
+ * gets an audit context and TIF_SYSCALL_AUDIT, so every syscall takes the traced slow path and
+ * file syscalls copy their path names, for records nothing on Android consumes. SELinux AVC
+ * messages don't need it (audit_log_start doesn't check audit_enabled) and still reach logd.
+ * Boot with audit=1 to get syscall records back.
+ */
+static int	audit_default;
 
 /* If auditing cannot proceed, audit_failure selects what happens. */
 static int	audit_failure = AUDIT_FAIL_PRINTK;
