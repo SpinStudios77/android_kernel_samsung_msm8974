@@ -96,8 +96,24 @@ static struct work_struct lazyplug_boost;
 static struct workqueue_struct *lazyplug_wq;
 static struct workqueue_struct *lazyplug_boost_wq;
 
+/* set through lazyplug_param_ops (below) so the sampling work starts and stops with it */
 static unsigned int __read_mostly lazyplug_active = 0;
-module_param(lazyplug_active, uint, 0664);
+
+/*
+ * Cores kept online when lazyplug turns cores off: with the screen off or in
+ * AOD, and when idle with the screen on if screen_on_hotplug is set.
+ * 2 = cpu0 and cpu1 stay on, cpu2 and cpu3 go offline.
+ */
+static unsigned int __read_mostly min_online_cores = 2;
+module_param(min_online_cores, uint, 0664);
+
+/*
+ * 1 = also take idle cores offline while the screen is on (LOLZ's lazyplug).
+ * 0 = keep every core online while the screen is on: on this 3.4 kernel each
+ * hotplug takes 25-85 ms and stalls the other cores (choppy Bluetooth audio,
+ * dropped frames), so cores only go offline at screen off / AOD.
+ */
+static unsigned int __read_mostly screen_on_hotplug = 0;
 
 static unsigned int __read_mostly touch_boost_active = 0;
 module_param(touch_boost_active, uint, 0664);
@@ -232,6 +248,30 @@ static unsigned int idle_count = 0;
 extern unsigned long avg_nr_running(void);
 extern unsigned long avg_cpu_nr_running(unsigned int cpu);
 
+/**
+ * first_offline_cpu() - the lowest core number lazyplug may take offline.
+ * @return min_online_cores, kept between 1 (cpu0 always stays) and the number of cores
+ */
+static unsigned int first_offline_cpu(void)
+{
+	return clamp_t(unsigned int, min_online_cores, 1, num_possible_cpus());
+}
+
+/**
+ * lazyplug_needs_sampling() - whether the 268 ms load sampling has a use.
+ * @return true when lazyplug is active, screen-on hotplug is on and the
+ *         screen is on; the samples only decide screen-on unplugging
+ */
+static bool lazyplug_needs_sampling(void)
+{
+	return lazyplug_active && screen_on_hotplug && !suspended;
+}
+
+/**
+ * cpu_all_ctrl() - brings every core online, or takes the cores from
+ * first_offline_cpu() up offline.
+ * @online: true to bring cores online, false to take them offline
+ */
 static void __ref cpu_all_ctrl(bool online) {
 	unsigned int cpu;
 
@@ -243,7 +283,7 @@ static void __ref cpu_all_ctrl(bool online) {
 		}
 	} else {
 		for_each_possible_cpu(cpu) {
-			if (!cpu_online(cpu) || cpu == 0)
+			if (!cpu_online(cpu) || cpu < first_offline_cpu())
 				continue;
 			cpu_down(cpu);
 		}
@@ -368,8 +408,8 @@ static void lazyplug_work_fn(struct work_struct *work)
 					idle_count++;
 
 				if (idle_count == DEF_IDLE_COUNT && persist_count == 0) {
-					/* take down everyone */
-					unplug_cpu(0);
+					/* take down everyone above min_online_cores */
+					unplug_cpu(first_offline_cpu() - 1);
 #ifdef DEBUG_LAZYPLUG
 					offline_state_count++;
 					if (previous_online_status == true) {
@@ -401,41 +441,91 @@ static void lazyplug_work_fn(struct work_struct *work)
 			pr_info("lazyplug is suspended!\n");
 #endif
 	}
-	queue_delayed_work(lazyplug_wq, &lazyplug_work,
-		msecs_to_jiffies(sampling_time));
+	/*
+	 * Sample again only if the samples are used (screen-on hotplug). The
+	 * work used to requeue itself every 268 ms forever, even inactive,
+	 * waking a CPU ~4 times a second for nothing.
+	 */
+	if (lazyplug_needs_sampling())
+		queue_delayed_work(lazyplug_wq, &lazyplug_work,
+			msecs_to_jiffies(sampling_time));
 }
 
+/**
+ * lazyplug_suspend() - screen off or AOD: stops the load sampling and, when
+ * active, takes the cores above min_online_cores offline. They then stay
+ * offline across every system suspend/resume until the screen turns on, so
+ * those no longer hotplug them each time.
+ */
 static void lazyplug_suspend(void)
 {
+	mutex_lock(&lazyplug_mutex);
+	suspended = true;
+	touched = false;
+	mutex_unlock(&lazyplug_mutex);
+	cancel_delayed_work_sync(&lazyplug_work);
+
 	if (lazyplug_active) {
-		pr_info("lazyplug: screen-off, turn off cores\n");
-		flush_workqueue(lazyplug_wq);
-
-		mutex_lock(&lazyplug_mutex);
-		suspended = true;
-		touched = false;
-		mutex_unlock(&lazyplug_mutex);
-
-		// put rest of the cores to sleep unconditionally!
+		pr_info("lazyplug: screen-off, keeping %u cores online\n",
+			first_offline_cpu());
 		cpu_all_ctrl(false);
 	}
 }
 
+/**
+ * lazyplug_resume() - screen on: brings every core back online (when active)
+ * and restarts the load sampling if screen-on hotplug uses it.
+ */
 static void lazyplug_resume(void)
 {
+	mutex_lock(&lazyplug_mutex);
+	/* keep cores awake long enough for faster wake up */
+	persist_count = BUSY_PERSISTENCE;
+	suspended = false;
+	mutex_unlock(&lazyplug_mutex);
+
 	if (lazyplug_active) {
 		pr_info("lazyplug: screen-on, turn on cores\n");
-		mutex_lock(&lazyplug_mutex);
-		/* keep cores awake long enough for faster wake up */
-		persist_count = BUSY_PERSISTENCE;
-		suspended = false;
-		mutex_unlock(&lazyplug_mutex);
-
 		schedule_work(&cpu_all_up_work);
 	}
-	queue_delayed_work(lazyplug_wq, &lazyplug_work,
-		msecs_to_jiffies(10));
+	if (lazyplug_needs_sampling())
+		queue_delayed_work(lazyplug_wq, &lazyplug_work,
+			msecs_to_jiffies(10));
 }
+
+/**
+ * lazyplug_param_set() - sets lazyplug_active or screen_on_hotplug, then
+ * starts the load sampling if it is now needed, and brings every core back
+ * online when lazyplug was turned off (any screen state) or screen-on
+ * unplugging was turned off with the screen on.
+ * @val: the new value, as written to the parameter file
+ * @kp: the parameter being set
+ * @return 0, or the parse error
+ */
+static int lazyplug_param_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (ret)
+		return ret;
+	/* before lazyplug_init() (kernel command line): nothing runs yet */
+	if (!lazyplug_wq)
+		return 0;
+	if (lazyplug_needs_sampling())
+		queue_delayed_work(lazyplug_wq, &lazyplug_work,
+			msecs_to_jiffies(10));
+	if (!lazyplug_active || (!suspended && !screen_on_hotplug))
+		schedule_work(&cpu_all_up_work);
+	return 0;
+}
+
+static struct kernel_param_ops lazyplug_param_ops = {
+	.set = lazyplug_param_set,
+	.get = param_get_uint,
+};
+module_param_cb(lazyplug_active, &lazyplug_param_ops, &lazyplug_active, 0664);
+module_param_cb(screen_on_hotplug, &lazyplug_param_ops, &screen_on_hotplug,
+		0664);
 
 static int state_notifier_call(struct notifier_block *this,
 				unsigned long event, void *data)
@@ -573,10 +663,12 @@ int __init lazyplug_init(void)
 				WQ_HIGHPRI | WQ_UNBOUND, 1);
 	lazyplug_boost_wq = alloc_workqueue("lplug_boost",
 				WQ_HIGHPRI | WQ_UNBOUND, 1);
-	INIT_DELAYED_WORK(&lazyplug_work, lazyplug_work_fn);
+	/* deferrable: the sampling never wakes an idle CPU by itself */
+	INIT_DEFERRABLE_WORK(&lazyplug_work, lazyplug_work_fn);
 	INIT_WORK(&lazyplug_boost, lazyplug_boost_fn);
-	queue_delayed_work(lazyplug_wq, &lazyplug_work,
-		msecs_to_jiffies(10));
+	if (lazyplug_needs_sampling())
+		queue_delayed_work(lazyplug_wq, &lazyplug_work,
+			msecs_to_jiffies(10));
 
 	return 0;
 }
