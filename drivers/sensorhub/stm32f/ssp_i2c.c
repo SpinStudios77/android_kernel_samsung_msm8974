@@ -24,10 +24,38 @@ static void clean_msg(struct ssp_msg *msg) {
 	kfree(msg);
 }
 
+/*
+ * How long the AP waits for the MCU to answer one step of the AP_INT/MCU_INT2 handshake. The
+ * stock loop allowed 501 checks 3 ms apart, about 1.5 s.
+ */
+#define SSP_HANDSHAKE_TIMEOUT_MS	1500
+
+/**
+ * ssp_wait_mcu_int2() - waits for the MCU to drive its MCU_INT2 line to a level, sleeping between
+ * checks. The MCU usually answers within a millisecond; the stock code spun in mdelay(3) for each
+ * check, so every sensor command (enable, rate change, read) burned at least 3 ms of CPU per
+ * handshake step, about 85 ms per screen wake/sleep cycle. do_transfer() holds a mutex and may
+ * sleep, so it can wait without spinning.
+ * @data: ssp driver data
+ * @level: the level to wait for (0 or 1)
+ * @ssp_down: set to true when the hub was shut down while waiting
+ * Return: 0 once MCU_INT2 is at @level, -1 on timeout or shutdown
+ */
+static int ssp_wait_mcu_int2(struct ssp_data *data, int level, bool *ssp_down)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(SSP_HANDSHAKE_TIMEOUT_MS);
+
+	while (!!gpio_get_value_cansleep(data->mcu_int2) != level) {
+		if ((*ssp_down = data->bSspShutdown) || time_after(jiffies, timeout))
+			return -1;
+		usleep_range(250, 500);
+	}
+	return 0;
+}
+
 static int do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 		struct completion *done, int timeout) {
 	int status = 0;
-	int iDelaycnt = 0;
 	bool msg_dead = false, ssp_down = false;
 	bool use_no_irq = msg->length == 0;
 
@@ -38,14 +66,11 @@ static int do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 	mutex_lock(&data->comm_mutex);
 
 	gpio_set_value_cansleep(data->ap_int, 0);
-	while (gpio_get_value_cansleep(data->mcu_int2)) {
-		mdelay(3);
-		if ((ssp_down = data->bSspShutdown) || iDelaycnt++ > 500) {
-			pr_err("[SSP]: %s exit1 - Time out!!\n", __func__);
-			gpio_set_value_cansleep(data->ap_int, 1);
-			status = -1;
-			goto exit;
-		}
+	if (ssp_wait_mcu_int2(data, 0, &ssp_down)) {
+		pr_err("[SSP]: %s exit1 - Time out!!\n", __func__);
+		gpio_set_value_cansleep(data->ap_int, 1);
+		status = -1;
+		goto exit;
 	}
 
 	status = spi_write(data->spi, msg, 9) >= 0;
@@ -63,15 +88,11 @@ static int do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 		mutex_unlock(&data->pending_mutex);
 	}
 
-	iDelaycnt = 0;
 	gpio_set_value_cansleep(data->ap_int, 1);
-	while (!gpio_get_value_cansleep(data->mcu_int2)) {
-		mdelay(3);
-		if ((ssp_down = data->bSspShutdown) || iDelaycnt++ > 500) {
-			pr_err("[SSP]: %s exit2 - Time out!!\n", __func__);
-			status = -2;
-			goto exit;
-		}
+	if (ssp_wait_mcu_int2(data, 1, &ssp_down)) {
+		pr_err("[SSP]: %s exit2 - Time out!!\n", __func__);
+		status = -2;
+		goto exit;
 	}
 
 exit:
