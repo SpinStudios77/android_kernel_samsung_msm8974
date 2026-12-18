@@ -40,9 +40,28 @@ struct msm_thermal_data {
 };
 
 #ifdef CONFIG_THERMAL_MONITOR
+/**
+ * msm_thermal_init() - start the kernel thermal monitor with the device-tree limits
+ * @pdata: limits and sensor read from the qcom,msm-thermal node
+ * Return: 0 on success, a negative errno otherwise
+ */
+extern int msm_thermal_init(struct msm_thermal_data *pdata);
+/**
+ * msm_thermal_device_init() - register the msm_thermal platform driver (called by the board file)
+ * Return: 0 on success, a negative errno otherwise
+ */
+extern int msm_thermal_device_init(void);
 extern int msm_thermal_set_frequency(uint32_t cpu, uint32_t freq,
 	bool is_max);
 #else
+static inline int msm_thermal_init(struct msm_thermal_data *pdata)
+{
+	return -ENOSYS;
+}
+static inline int msm_thermal_device_init(void)
+{
+	return -ENOSYS;
+}
 static inline int msm_thermal_set_frequency(uint32_t cpu, uint32_t freq,
 	bool is_max)
 {

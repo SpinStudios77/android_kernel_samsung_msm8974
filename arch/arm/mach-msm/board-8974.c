@@ -560,6 +560,12 @@ void __init msm8974_add_drivers(void)
 	else
 		msm_clock_init(&msm8974_clock_init_data);
 	tsens_tm_init_driver();
+	/*
+	 * Qualcomm's msm_thermal (KTM) registers here, after tsens, as in CAF. LOLZ dropped this
+	 * call for its simple driver; without it KTM never probes: no /dev/msm_thermal_query for
+	 * thermal-engine, no boot-time limits, no cold-temperature voltage restriction.
+	 */
+	msm_thermal_device_init();
 }
 
 static struct of_dev_auxdata msm_hsic_host_adata[] = {
