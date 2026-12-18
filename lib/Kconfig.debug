@@ -334,9 +334,20 @@ config SYSRQ_SCHED_DEBUG
 	  "show-blocked-tasks(W)" sysrq-triggers will print additional
 	  scheduling statistics.
 
+config SCHED_INFO
+	bool "Per-task scheduler run-delay accounting"
+	depends on PROC_FS
+	help
+	  Keeps, for every task, how long it waited on a run queue and how many
+	  times it ran, and exports them in /proc/PID/schedstat. Android reads
+	  this file to extend app start, broadcast and service timeouts by the
+	  time an app was only waiting for a CPU. Costs a few additions per
+	  context switch; the full statistics stay under SCHEDSTATS.
+
 config SCHEDSTATS
 	bool "Collect scheduler statistics"
 	depends on DEBUG_KERNEL && PROC_FS
+	select SCHED_INFO
 	help
 	  If you say Y here, additional code will be inserted into the
 	  scheduler and related routines to collect statistics about
