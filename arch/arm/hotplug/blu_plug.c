@@ -129,11 +129,37 @@ out:
 	up_timer = 0;
 }
 
+/**
+ * would_overload - tells whether taking one CPU offline would push the CPUs
+ * left online to up_threshold, so the same load would plug it straight back in.
+ * @online_cpus: number of CPUs online now
+ * @avg_load: their average load in percent
+ *
+ * Return: true if the load spread over online_cpus - 1 CPUs would reach
+ * up_threshold (or if only one CPU is online).
+ */
+static inline bool would_overload(unsigned int online_cpus, unsigned int avg_load)
+{
+	if (online_cpus <= 1)
+		return true;
+
+	return avg_load * online_cpus >= up_threshold * (online_cpus - 1);
+}
+
 /*
- * Every DELAY, check the average load of online CPUs. If the average load
- * is above up_threshold bring online one more CPU if up_timer has expired.
- * If the average load is below up_threshold offline one more CPU if the
- * down_timer has expired.
+ * Every DELAY, check the average load of online CPUs. Bring one more CPU
+ * online once the average load has been at or above up_threshold for
+ * up_timer_cnt samples in a row. Offline one CPU once the load has stayed
+ * low enough for down_timer_cnt samples in a row: low enough means the
+ * remaining CPUs would stay below up_threshold.
+ *
+ * Both counts used to be plain delays since the last hotplug, so a single
+ * busy sample plugged a CPU in (at idle, the load is measured at the lowest
+ * frequency, where a lock screen clock tick reads as 85 %) and any load
+ * between the two levels took a CPU down and brought it back about once a
+ * second. Every hotplug stalls all CPUs on this kernel (A2DP underflows,
+ * jank): 20 changes in 15 s with the screen on and idle, 23 under a steady
+ * two-thread load.
  */
 static void load_timer(struct work_struct *work)
 {
@@ -151,6 +177,14 @@ static void load_timer(struct work_struct *work)
 		avg_load += cpufreq_quick_get_util(cpu);
 
 	avg_load /= online_cpus;
+
+	/* Too busy to lose a CPU: restart the count of low-load samples. */
+	if (would_overload(online_cpus, avg_load))
+		down_timer = 0;
+
+	/* Not busy enough to need one more: restart the count of high-load samples. */
+	if (avg_load < up_threshold)
+		up_timer = 0;
 
 #if DEBUG
 	pr_debug("%s: avg_load: %u, num_online_cpus: %u\n", __func__, avg_load, num_online_cpus());
