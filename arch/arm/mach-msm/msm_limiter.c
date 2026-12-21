@@ -41,7 +41,11 @@
  */
 
 #define DEFAULT_SUSP_MAX_FREQUENCY	1958400
-#define DEFAULT_RESUME_MAX_FREQUENCY	2496000
+/*
+ * Screen-on maximum until userspace raises it: the stock 2.2656 GHz, so the overclock is not used
+ * during boot (thermal restarts); the ROM writes 2496000 to resume_max_freq once boot completes.
+ */
+#define DEFAULT_RESUME_MAX_FREQUENCY	2265600
 #define DEFAULT_MIN_FREQUENCY		268800
 
 static struct notifier_block notif;

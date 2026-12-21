@@ -44,6 +44,13 @@
 
 #define LOLZ_MIN_FREQ	268800
 #define LOLZ_MAX_FREQ	2496000
+/*
+ * Policy maximum a CPU starts with: the stock 2.2656 GHz. Boot keeps every core busy before
+ * thermal-engine runs, and at the 2.496 GHz overclock some phones overheated and restarted in a
+ * loop. The overclock stays available (cpuinfo max) and the ROM switches it on once Android has
+ * booted, through msm_limiter's resume_max_freq.
+ */
+#define LOLZ_BOOT_MAX_FREQ	2265600
 
 #ifdef CONFIG_CPU_VOLTAGE_TABLE
 static struct cpufreq_frequency_table *dts_freq_table;
@@ -295,7 +302,7 @@ static int __cpuinit msm_cpufreq_init(struct cpufreq_policy *policy)
 		policy->cpuinfo.max_freq = LOLZ_MAX_FREQ;
 	}
 	policy->min = LOLZ_MIN_FREQ;
-	policy->max = LOLZ_MAX_FREQ;
+	policy->max = LOLZ_BOOT_MAX_FREQ;
 
 	if (is_clk)
 		cur_freq = clk_get_rate(cpu_clk[policy->cpu])/1000;
