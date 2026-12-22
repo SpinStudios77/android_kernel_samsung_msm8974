@@ -42,11 +42,40 @@ static inline rwlock_t *ksu_get_policy_rwlock() { extern rwlock_t policy_rwlock;
 static inline rwlock_t *ksu_get_policy_rwlock() { return NULL; }
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0) || defined(KSU_COMPAT_HAS_BACKPORTED_CPUS_PTR)
-static inline cpumask_t *ksu_get_current_cpumask_t() { return current->cpus_ptr; }
-#else
-static inline cpumask_t *ksu_get_current_cpumask_t() { return &current->cpus_allowed; }
-#endif
+/**
+ * ksu_policy_write_lock() - takes policy_rwlock to change the policy in place
+ * @lock: the lock
+ *
+ * Preemption has to stay off until ksu_policy_write_unlock(). Every permission check that
+ * isn't cached takes this lock for reading and spins with preemption off, so if another
+ * task gets to run on this CPU and does one, the writer never runs again to release the
+ * lock, and soon all CPUs spin.
+ *
+ * The policy code allocates with GFP_KERNEL, which may sleep to reclaim memory.
+ * PF_MEMALLOC makes the allocator use the reserves instead.
+ *
+ * Return: the task's PF_MEMALLOC flag as it was, for ksu_policy_write_unlock().
+ */
+static unsigned int ksu_policy_write_lock(rwlock_t *lock)
+{
+	unsigned int old_flag = current->flags & PF_MEMALLOC;
+
+	current->flags |= PF_MEMALLOC;
+	write_lock(lock);
+
+	return old_flag;
+}
+
+/**
+ * ksu_policy_write_unlock() - releases policy_rwlock after changing the policy
+ * @lock: the lock
+ * @old_flag: what ksu_policy_write_lock() returned
+ */
+static void ksu_policy_write_unlock(rwlock_t *lock, unsigned int old_flag)
+{
+	write_unlock(lock);
+	current->flags = (current->flags & ~PF_MEMALLOC) | old_flag;
+}
 
 #endif // < 5.10
 
@@ -156,48 +185,17 @@ out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 #else
 
-	cpumask_t old_mask;
+	unsigned int old_flag;
 	db = get_policydb();
 
 	rwlock_t *lock = ksu_get_policy_rwlock();
 	if (!lock)
 		goto do_stop_machine;
 
-	/*
-	 * HACK: write_lock() is held with preempt enabled. DO NOT let the
-	 * task be migrated to any other CPU than the current CPU. And since
-	 * set_cpus_allowed_ptr() can sleep, use raw_smp_processor_id() to get
-	 * current CPU and bypass preemption checks.
-	 */
-	cpumask_copy(&old_mask, ksu_get_current_cpumask_t());
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-
 	pr_info("%s: type: policy_rwlock \n", __func__);
-	write_lock(lock);
-	preempt_enable();
-
-	// we do this dance since both kernel and userspace can trigger this
-	if (likely(current && current->mm))
-		goto has_current_mm;
-
+	old_flag = ksu_policy_write_lock(lock);
 	apply_kernelsu_rules_fn((void *)db);
-	goto out_unlock;
-
-has_current_mm:
-	;
-	// HACK: raise priority of this to the heavens
-	int old_policy = current->policy;
-	struct sched_param old_param = { .sched_priority = current->rt_priority };
-	struct sched_param new_param = { .sched_priority = 50 };
-
-	sched_setscheduler_nocheck(current, 1, &new_param); // raise, fifo, 50
-	apply_kernelsu_rules_fn((void *)db);
-	sched_setscheduler_nocheck(current, old_policy, &old_param); // restore
-
-out_unlock:
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, &old_mask);
+	ksu_policy_write_unlock(lock, old_flag);
 	goto out_flush;
 
 do_stop_machine:
@@ -649,7 +647,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	u8 *payload;
 	int ret = 0;
 	int success_cmd_count = 0;
-	cpumask_t old_mask;
+	unsigned int old_flag;
 
 	if (!user_data || !data_len)
     		return -EINVAL;
@@ -679,38 +677,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	if (!lock)
 		goto do_stop_machine;
 
-	/*
-	 * HACK: write_lock() is held with preempt enabled. DO NOT let the
-	 * task be migrated to any other CPU than the current CPU. And since
-	 * set_cpus_allowed_ptr() can sleep, use raw_smp_processor_id() to get
-	 * current CPU and bypass preemption checks.
-	 */
-	cpumask_copy(&old_mask, ksu_get_current_cpumask_t());
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-
-	write_lock(lock);
-	preempt_enable();
-
-	if (likely(current && current->mm))
-		goto has_current_mm;
-
+	old_flag = ksu_policy_write_lock(lock);
 	ret = handle_sepolicy_fn((void *)&ctx);
-	goto out_unlock;
-
-has_current_mm:
-	;
-	int old_policy = current->policy;
-	struct sched_param old_param = { .sched_priority = current->rt_priority };
-	struct sched_param new_param = { .sched_priority = 50 };
-
-	sched_setscheduler_nocheck(current, 1, &new_param);
-	ret = handle_sepolicy_fn((void *)&ctx);
-	sched_setscheduler_nocheck(current, old_policy, &old_param);
-
-out_unlock:
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, &old_mask);
+	ksu_policy_write_unlock(lock, old_flag);
 	goto out_done;
 
 do_stop_machine:
