@@ -137,7 +137,17 @@ static void new_touch(int x, int y) {
 	wake_lock_timeout(&dt2w_wakelock, msecs_to_jiffies(500));
 }
 
-/* Doubletap2wake main function */
+/**
+ * detect_doubletap2wake() - counts taps while the screen is off and wakes on the second one
+ * @x: horizontal position of the tap
+ * @y: vertical position of the tap
+ * @st: true for a tap with a single finger
+ *
+ * The second tap has to follow within DT2W_TIME and DT2W_FEATHER of the first. Taps
+ * within 100 pixels of the left and right edges don't count (hand holding the phone).
+ * Every mode but 0 covers the whole height: 1 used to ignore the upper half and 2 not,
+ * but Android only knows on and off, and writes 1.
+ */
 static void detect_doubletap2wake(int x, int y, bool st)
 {
         bool single_touch = st;
@@ -146,9 +156,6 @@ static void detect_doubletap2wake(int x, int y, bool st)
                 x, y, tap_time_pre);
 #endif
 	if (x < 100 || x > 980)
-        	return;
-
-	if (dt2w_switch < 2 && y < 1000)
         	return;
 
 	if ((single_touch) && (dt2w_switch > 0) && (exec_count) && (touch_cnt)) {
