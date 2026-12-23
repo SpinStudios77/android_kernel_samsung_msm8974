@@ -12,6 +12,7 @@
  */
 
 #include <linux/export.h>
+#include <linux/rmap.h>
 #include <linux/vmalloc.h>
 #include <linux/memory_alloc.h>
 #include <asm/cacheflush.h>
@@ -331,46 +332,96 @@ static void outer_cache_range_op_sg(struct scatterlist *sg, int sglen, int op)
 }
 #endif
 
-static int kgsl_page_alloc_vmfault(struct kgsl_memdesc *memdesc,
-				struct vm_area_struct *vma,
-				struct vm_fault *vmf)
+/* Pages that are mapped at once when one of them is touched; a power of two */
+#define KGSL_FAULT_PAGES 16
+
+/**
+ * kgsl_page_alloc_page() - find a page of an allocation
+ * @memdesc: the allocation
+ * @pgoff: number of the page, smaller than the number of pages
+ *
+ * Return: the page
+ */
+static struct page *kgsl_page_alloc_page(struct kgsl_memdesc *memdesc,
+				unsigned int pgoff)
 {
-	int i, pgoff;
 	struct scatterlist *s = memdesc->sg;
-	unsigned int offset;
 
-	offset = ((unsigned long) vmf->virtual_address - vma->vm_start);
-
-	if (offset >= memdesc->size)
-		return VM_FAULT_SIGBUS;
-
-	pgoff = offset >> PAGE_SHIFT;
+	/* The normal case: all entries are single pages */
+	if (memdesc->sglen == PAGE_ALIGN(memdesc->size) >> PAGE_SHIFT)
+		return sg_page(&s[pgoff]);
 
 	/*
 	 * The sglist might be comprised of mixed blocks of memory depending
 	 * on how many 64K pages were allocated.  This means we have to do math
 	 * to find the actual 4K page to map in user space
 	 */
-
-	for (i = 0; i < memdesc->sglen; i++) {
-		int npages = s->length >> PAGE_SHIFT;
-
-		if (pgoff < npages) {
-			struct page *page = sg_page(s);
-
-			page = nth_page(page, pgoff);
-
-			get_page(page);
-			vmf->page = page;
-
-			return 0;
-		}
-
-		pgoff -= npages;
+	while (pgoff >= s->length >> PAGE_SHIFT) {
+		pgoff -= s->length >> PAGE_SHIFT;
 		s = sg_next(s);
 	}
+	return nth_page(sg_page(s), pgoff);
+}
 
-	return VM_FAULT_SIGBUS;
+/**
+ * kgsl_page_alloc_vmfault() - map the page that a process has touched
+ * @memdesc: the allocation
+ * @vma: its mapping
+ * @vmf: the fault
+ *
+ * The pages around it are mapped as well: buffers and textures are filled from
+ * the start to the end, and a fault costs more than mapping a few pages. They
+ * are marked as written, or the first write to each would cause another fault.
+ * vm_insert_page() isn't used because it flushes the cache for each page, but
+ * new graphics memory has nothing in the cache.
+ *
+ * Return: VM_FAULT_NOPAGE, VM_FAULT_OOM, or VM_FAULT_SIGBUS outside of the
+ * allocation
+ */
+static int kgsl_page_alloc_vmfault(struct kgsl_memdesc *memdesc,
+				struct vm_area_struct *vma,
+				struct vm_fault *vmf)
+{
+	unsigned long offset = ((unsigned long)vmf->virtual_address & PAGE_MASK)
+		- vma->vm_start;
+	unsigned long addr, end;
+	spinlock_t *ptl;
+	pte_t *pte;
+
+	if (offset >= memdesc->size)
+		return VM_FAULT_SIGBUS;
+
+	/* A block that lies in one page table, within the mapping */
+	addr = (vma->vm_start + offset) & ~(KGSL_FAULT_PAGES * PAGE_SIZE - 1);
+	end = min(addr + KGSL_FAULT_PAGES * PAGE_SIZE, vma->vm_end);
+	end = min(end, vma->vm_start + (unsigned long)PAGE_ALIGN(memdesc->size));
+	addr = max(addr, vma->vm_start);
+
+	pte = get_locked_pte(vma->vm_mm, addr, &ptl);
+	if (pte == NULL)
+		return VM_FAULT_OOM;
+
+	for (; addr < end; addr += PAGE_SIZE, pte++) {
+		struct page *page;
+		pte_t entry;
+
+		if (!pte_none(*pte))
+			continue;
+
+		page = kgsl_page_alloc_page(memdesc,
+				(addr - vma->vm_start) >> PAGE_SHIFT);
+		entry = mk_pte(page, vma->vm_page_prot);
+		if (vma->vm_flags & VM_WRITE)
+			entry = pte_mkwrite(pte_mkdirty(entry));
+
+		get_page(page);
+		inc_mm_counter(vma->vm_mm, MM_FILEPAGES);
+		page_add_file_rmap(page);
+		set_pte_at(vma->vm_mm, addr, pte, entry);
+	}
+
+	pte_unmap_unlock(pte - 1, ptl);
+	return VM_FAULT_NOPAGE;
 }
 
 static int kgsl_page_alloc_vmflags(struct kgsl_memdesc *memdesc)
