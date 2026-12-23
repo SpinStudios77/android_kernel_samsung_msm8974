@@ -19,6 +19,7 @@
  */
 
 #include "sdcardfs.h"
+#include "linux/ctype.h"
 #include "linux/delay.h"
 
 /* The dentry cache is just so we have properly sized dentries */
@@ -220,6 +221,94 @@ int sdcardfs_interpose(struct dentry *dentry, struct super_block *sb,
 	return PTR_ERR(ret_dentry);
 }
 
+/**
+ * struct sdcardfs_name_data - a search for a name in a folder
+ * @to_find: the name, in any case
+ * @name: receives the name as it is on the disk
+ * @found: whether there is one
+ */
+struct sdcardfs_name_data {
+	const struct qstr *to_find;
+	char *name;
+	bool found;
+};
+
+/**
+ * sdcardfs_name_match() - compare one entry of a folder
+ * @__buf: the search, struct sdcardfs_name_data
+ * @name: name of the entry, not terminated
+ * @namelen: its length
+ * @offset: unused
+ * @ino: unused
+ * @d_type: unused
+ *
+ * Return: 1 to stop reading the folder because this is the one, else 0
+ */
+static int sdcardfs_name_match(void *__buf, const char *name, int namelen,
+		loff_t offset, u64 ino, unsigned int d_type)
+{
+	struct sdcardfs_name_data *buf = __buf;
+
+	if (namelen != buf->to_find->len ||
+			strncasecmp(name, buf->to_find->name, namelen))
+		return 0;
+
+	memcpy(buf->name, name, namelen);
+	buf->name[namelen] = 0;
+	buf->found = true;
+	return 1;
+}
+
+/**
+ * sdcardfs_find_other_case() - look for a name with other upper/lower case
+ * @dir: folder of the lower filesystem, which is case sensitive
+ * @name: the name, which doesn't exist exactly like this
+ * @found: receives the path with references if there is one
+ *
+ * This reads the folder. Comparing with the cached entries only, as it was
+ * done before, didn't find files that nobody had used since the start of the
+ * phone, and folders could be created twice.
+ *
+ * Return: 0, or -ENOENT if there is no such file, or another error
+ */
+static int sdcardfs_find_other_case(struct path *dir, const struct qstr *name,
+		struct path *found)
+{
+	struct sdcardfs_name_data buffer = { .to_find = name };
+	struct file *file;
+	unsigned int i;
+	int err;
+
+	/* Without letters there is no other case. */
+	for (i = 0; i < name->len; i++)
+		if (isalpha(name->name[i]))
+			break;
+	if (i == name->len)
+		return -ENOENT;
+
+	buffer.name = __getname();
+	if (!buffer.name)
+		return -ENOMEM;
+
+	/* dentry_open() takes over the references, also if it fails */
+	path_get(dir);
+	file = dentry_open(dir->dentry, dir->mnt, O_RDONLY, current_cred());
+	if (IS_ERR(file)) {
+		err = -ENOENT;
+	} else {
+		err = vfs_readdir(file, sdcardfs_name_match, &buffer);
+		fput(file);
+		if (buffer.found)
+			err = vfs_path_lookup(dir->dentry, dir->mnt,
+					buffer.name, 0, found);
+		else if (err >= 0)
+			err = -ENOENT;
+	}
+
+	__putname(buffer.name);
+	return err;
+}
+
 /*
  * Main driver function for sdcardfs's lookup.
  *
@@ -256,29 +345,9 @@ static struct dentry *__sdcardfs_lookup(struct dentry *dentry,
 	err = vfs_path_lookup(lower_dir_dentry, lower_dir_mnt, name->name, 0,
 				&lower_nd.path);
 	/* check for other cases */
-	if (err == -ENOENT) {
-		struct dentry *child;
-		struct dentry *match = NULL;
-		mutex_lock(&lower_dir_dentry->d_inode->i_mutex);
-		spin_lock(&lower_dir_dentry->d_lock);
-		list_for_each_entry(child, &lower_dir_dentry->d_subdirs, d_child) {
-			if (child && child->d_inode) {
-				if (qstr_case_eq(&child->d_name, name)) {
-					match = dget(child);
-					break;
-				}
-			}
-		}
-		spin_unlock(&lower_dir_dentry->d_lock);
-		mutex_unlock(&lower_dir_dentry->d_inode->i_mutex);
-		if (match) {
-			err = vfs_path_lookup(lower_dir_dentry,
-						lower_dir_mnt,
-						match->d_name.name, 0,
-						&lower_nd.path);
-			dput(match);
-		}
-	}
+	if (err == -ENOENT)
+		err = sdcardfs_find_other_case(lower_parent_path, name,
+				&lower_nd.path);
 
 	/* no error: handle positive dentries */
 	if (!err) {
