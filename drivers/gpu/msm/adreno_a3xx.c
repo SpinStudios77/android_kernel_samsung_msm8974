@@ -3055,8 +3055,16 @@ static void a3xx_fatal_err_callback(struct adreno_device *adreno_dev, int bit)
 	KGSL_DRV_CRIT(device, "%s\n", err);
 	kgsl_pwrctrl_irq(device, KGSL_PWRFLAGS_OFF);
 
-	/* Trigger a fault in the dispatcher - this will effect a restart */
-	adreno_dispatcher_irq_fault(device);
+	/*
+	 * Trigger a fault in the dispatcher - this will effect a restart.
+	 *
+	 * Other errors come from bad commands, but a hang can happen by chance,
+	 * when parts of the GPU block each other. So report it like a hang that
+	 * the timer has found: the commands are tried again before they are
+	 * skipped.
+	 */
+	adreno_set_gpu_fault(ADRENO_DEVICE(device), ADRENO_SOFT_FAULT);
+	adreno_dispatcher_schedule(device);
 }
 
 static void a3xx_err_callback(struct adreno_device *adreno_dev, int bit)
