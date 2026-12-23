@@ -215,7 +215,12 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 
 	trace_kgsl_pwrlevel(device, pwr->active_pwrlevel, pwrlevel->gpu_freq);
 #ifdef CONFIG_CPU_FREQ_GOV_ELEMENTALX
-        graphics_boost = pwr->active_pwrlevel;
+	/*
+	 * ElementalX counts in the levels of an older table: below 4 is fast, 5 is
+	 * normal and 6 is slow.
+	 */
+	graphics_boost = pwrlevel->gpu_freq > 500000000 ? 2 :
+		pwrlevel->gpu_freq > 300000000 ? 5 : 6;
 #endif
 }
 

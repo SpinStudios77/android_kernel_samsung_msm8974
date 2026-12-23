@@ -68,6 +68,91 @@ static unsigned int tz_cap = CAP;
 /* Boolean to detect if panel has gone off */
 static bool power_suspended = false;
 
+/* Decide in local_decision() instead of in TrustZone */
+static bool local = true;
+module_param(local, bool, 0644);
+
+/* Load in percent from which on each level is too slow, the fastest one first */
+static unsigned int local_up[] = { 100, 82, 45 };
+module_param_array(local_up, uint, NULL, 0644);
+
+/* Load in percent up to which the next slower level is certainly enough */
+static unsigned int local_down[] = { 42, 20, 0 };
+module_param_array(local_down, uint, NULL, 0644);
+
+/* Load in percent up to which the next slower level is worth a try */
+static unsigned int local_try[] = { 66, 25, 0 };
+module_param_array(local_try, uint, NULL, 0644);
+
+/* Shortest time to judge the load, about a frame at 60 Hz */
+#define LOCAL_WINDOW		15000
+/* So many decisions in a row have to agree before the GPU gets slower */
+#define LOCAL_CALM		4
+/* Decisions until the slower level is tried (again), doubled by failures */
+#define LOCAL_WAIT_MIN		16
+#define LOCAL_WAIT_MAX		1024
+
+/**
+ * local_decision() - choose a power level from the load
+ * @level: current level, 0 is the fastest one
+ * @slowest: number of the slowest level
+ * @total: microseconds since the last decision
+ * @busy: microseconds of these in which the GPU was busy
+ *
+ * TrustZone's algorithm only knows the clocks. On MSM8974 the same work takes
+ * about 30 percent more energy at 550 MHz than at 320 MHz, but the same at
+ * 200 MHz as at 320 MHz (battery voltage under load, SM-N9005). So 320 MHz is
+ * the level to be on. 200 MHz is only good for tiny loads, and 550 MHz for
+ * frames that wouldn't be ready in time otherwise.
+ *
+ * How much longer the work takes on a slower level depends on how often the
+ * GPU waits for the memory: at 320 MHz it is between 1.2 and 1.7 times. If
+ * that decides, the slower level is tried. When it turns out to be too slow,
+ * the next try comes after twice the time.
+ *
+ * Return: number of levels to go, negative for faster ones
+ */
+static int local_decision(int level, int slowest, u32 total, u32 busy)
+{
+	static unsigned int calm, wait = LOCAL_WAIT_MIN, since = LOCAL_WAIT_MAX;
+	static bool tried;
+	unsigned int load;
+	int i = min_t(int, level, ARRAY_SIZE(local_up) - 1);
+
+	while (total >= 1 << 24) {
+		total >>= 1;
+		busy >>= 1;
+	}
+	load = busy * 100 / total;
+	if (since < LOCAL_WAIT_MAX)
+		since++;
+
+	if (level > 0 && load >= local_up[i]) {
+		/* Too slow. If that was a try, be more patient with the next. */
+		if (tried && since < LOCAL_WAIT_MIN)
+			wait = min_t(unsigned int, wait * 2, LOCAL_WAIT_MAX);
+		tried = false;
+		calm = since = 0;
+		return -1;
+	}
+	if (tried && since >= LOCAL_WAIT_MIN) {
+		/* The slower level has been good enough for a while */
+		tried = false;
+		wait = LOCAL_WAIT_MIN;
+	}
+	if (level >= slowest || load > local_try[i]) {
+		calm = 0;
+		return 0;
+	}
+	if (load > local_down[i] && since < wait)
+		return 0;
+	if (++calm < LOCAL_CALM)
+		return 0;
+	tried = load > local_down[i];
+	calm = since = 0;
+	return 1;
+}
+
 /* Trap into the TrustZone, and call funcs there. */
 static int __secure_tz_entry2(u32 cmd, u32 val1, u32 val2)
 {
@@ -173,7 +258,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	 * busier than MIN_BUSY.
 	 */
 	if ((stats.total_time == 0) ||
-		(priv->bin.total_time < FLOOR) ||
+		(priv->bin.total_time < (local ? LOCAL_WINDOW : FLOOR)) ||
 		(unsigned int) priv->bin.busy_time < MIN_BUSY) {
 		return 0;
 	}
@@ -204,6 +289,10 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 		val = -1 * (level - max_level);
 		busy_bin = 0;
 		frame_flag = 0;
+	} else if (local) {
+		val = local_decision(level, min_level,
+				priv->bin.total_time,
+				priv->bin.busy_time);
 	} else {
 		val = __secure_tz_entry3(TZ_UPDATE_ID,
 				level,
