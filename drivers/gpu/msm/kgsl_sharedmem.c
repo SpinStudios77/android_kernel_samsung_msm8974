@@ -758,7 +758,15 @@ _kgsl_sharedmem_page_alloc(struct kgsl_memdesc *memdesc,
 		ptr = vmap(&pages[j], step, VM_IOREMAP, page_prot);
 
 		if (ptr != NULL) {
+			/*
+			 * This mapping isn't cached, but the cache can still
+			 * hold what the last owner of the pages has written.
+			 * Write it back before: afterwards it would replace
+			 * the zeros, and somebody else would get the data.
+			 */
+			dmac_flush_range(ptr, ptr + step * PAGE_SIZE);
 			memset(ptr, 0, step * PAGE_SIZE);
+			/* The CPU may have read old data into the cache since */
 			dmac_flush_range(ptr, ptr + step * PAGE_SIZE);
 			vunmap(ptr);
 		} else {
