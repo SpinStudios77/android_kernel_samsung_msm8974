@@ -518,6 +518,11 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	}
 
 	mutex_init(&devfreq->lock);
+	/*
+	 * Governors without polling cancel the work without having started it
+	 * (msm_cpufreq), so it has to be valid from the beginning.
+	 */
+	INIT_DEFERRABLE_WORK(&devfreq->work, devfreq_monitor);
 	mutex_lock(&devfreq->lock);
 	devfreq->dev.parent = dev;
 	devfreq->dev.class = devfreq_class;
