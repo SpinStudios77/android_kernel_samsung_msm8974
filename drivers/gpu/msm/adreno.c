@@ -1612,6 +1612,10 @@ static int adreno_of_get_pwrlevels(struct device_node *parent,
 		pdata->init_level = 1;
 	}
 
+	if (of_property_read_u32(parent, "qcom,max-pwrlevel",
+		&pdata->max_level) || pdata->max_level > pdata->num_levels - 2)
+		pdata->max_level = 0;
+
 	ret = 0;
 done:
 	return ret;

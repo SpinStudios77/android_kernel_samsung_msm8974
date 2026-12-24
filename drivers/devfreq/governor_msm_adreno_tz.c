@@ -72,6 +72,16 @@ static bool power_suspended = false;
 static bool local = true;
 module_param(local, bool, 0644);
 
+/*
+ * Levels at the fast end that need the same voltage: 600 and 550 MHz. The work
+ * costs the same on both, so only the fastest one that is allowed gets used.
+ */
+#define LOCAL_FAST		2
+
+/*
+ * The next three have one number for all of these levels together, then one for
+ * each slower level.
+ */
 /* Load in percent from which on each level is too slow, the fastest one first */
 static unsigned int local_up[] = { 100, 82, 45 };
 module_param_array(local_up, uint, NULL, 0644);
@@ -105,6 +115,9 @@ module_param_array(local_try, uint, NULL, 0644);
  * the level to be on. 200 MHz is only good for tiny loads, and 550 MHz for
  * frames that wouldn't be ready in time otherwise.
  *
+ * 600 MHz need the same voltage as 550 MHz, so they cost the same for each
+ * frame. From 320 MHz it goes directly to the fastest level that is allowed.
+ *
  * How much longer the work takes on a slower level depends on how often the
  * GPU waits for the memory: at 320 MHz it is between 1.2 and 1.7 times. If
  * that decides, the slower level is tried. When it turns out to be too slow,
@@ -117,7 +130,8 @@ static int local_decision(int level, int slowest, u32 total, u32 busy)
 	static unsigned int calm, wait = LOCAL_WAIT_MIN, since = LOCAL_WAIT_MAX;
 	static bool tried;
 	unsigned int load;
-	int i = min_t(int, level, ARRAY_SIZE(local_up) - 1);
+	int i = clamp_t(int, level - (LOCAL_FAST - 1), 0,
+			ARRAY_SIZE(local_up) - 1);
 
 	while (total >= 1 << 24) {
 		total >>= 1;
@@ -127,13 +141,22 @@ static int local_decision(int level, int slowest, u32 total, u32 busy)
 	if (since < LOCAL_WAIT_MAX)
 		since++;
 
-	if (level > 0 && load >= local_up[i]) {
+	/*
+	 * kgsl refuses levels above the limits of the user and of the thermal
+	 * daemon. Try now and then whether the limit is still there.
+	 */
+	if (level > 0 && level < LOCAL_FAST && load > local_try[0] &&
+			since >= LOCAL_WAIT_MIN) {
+		calm = since = 0;
+		return -level;
+	}
+	if (level >= LOCAL_FAST && load >= local_up[i]) {
 		/* Too slow. If that was a try, be more patient with the next. */
 		if (tried && since < LOCAL_WAIT_MIN)
 			wait = min_t(unsigned int, wait * 2, LOCAL_WAIT_MAX);
 		tried = false;
 		calm = since = 0;
-		return -1;
+		return level == LOCAL_FAST ? -level : -1;
 	}
 	if (tried && since >= LOCAL_WAIT_MIN) {
 		/* The slower level has been good enough for a while */
@@ -150,7 +173,7 @@ static int local_decision(int level, int slowest, u32 total, u32 busy)
 		return 0;
 	tried = load > local_down[i];
 	calm = since = 0;
-	return 1;
+	return level < LOCAL_FAST ? LOCAL_FAST - level : 1;
 }
 
 /* Trap into the TrustZone, and call funcs there. */

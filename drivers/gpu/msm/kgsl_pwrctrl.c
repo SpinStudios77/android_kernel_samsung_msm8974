@@ -279,32 +279,21 @@ static int kgsl_pwrctrl_thermal_pwrlevel_show(struct device *dev,
 	return snprintf(buf, PAGE_SIZE, "%d\n", pwr->thermal_pwrlevel);
 }
 
-static int kgsl_pwrctrl_max_pwrlevel_store(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf, size_t count)
+/**
+ * set_user_max() - set the fastest level that the user allows
+ * @device: the GPU; its mutex is held
+ * @level: number of the level
+ */
+static void set_user_max(struct kgsl_device *device, unsigned int level)
 {
-	struct kgsl_device *device = kgsl_device_from_dev(dev);
-	struct kgsl_pwrctrl *pwr;
-	int ret, max_level;
-	unsigned int level = 0;
-
-	if (device == NULL)
-		return 0;
-
-	pwr = &device->pwrctrl;
-
-	ret = kgsl_sysfs_store(buf, &level);
-	if (ret)
-		return ret;
-
-	kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int max_level;
 
 	/* You can't set a maximum power level lower than the minimum */
 	if (level > pwr->min_pwrlevel)
 		level = pwr->min_pwrlevel;
 
 	pwr->max_pwrlevel = level;
-
 
 	max_level = max_t(int, pwr->thermal_pwrlevel, pwr->max_pwrlevel);
 
@@ -314,6 +303,25 @@ static int kgsl_pwrctrl_max_pwrlevel_store(struct device *dev,
 	 */
 	if (max_level > pwr->active_pwrlevel)
 		kgsl_pwrctrl_pwrlevel_change(device, max_level);
+}
+
+static int kgsl_pwrctrl_max_pwrlevel_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct kgsl_device *device = kgsl_device_from_dev(dev);
+	int ret;
+	unsigned int level = 0;
+
+	if (device == NULL)
+		return 0;
+
+	ret = kgsl_sysfs_store(buf, &level);
+	if (ret)
+		return ret;
+
+	kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
+	set_user_max(device, level);
 	kgsl_mutex_unlock(&device->mutex, &device->mutex_owner);
 
 	return count;
@@ -424,6 +432,21 @@ static int _get_nearest_pwrlevel(struct kgsl_pwrctrl *pwr, unsigned int clock)
 	return -ERANGE;
 }
 
+/**
+ * by_thermal_engine() - is it the thermal daemon that uses a file?
+ *
+ * It limits the GPU with max_gpuclk, and so do the users' kernel managers. As
+ * long as that was one limit they undid each other's work: whenever the phone
+ * had cooled down the daemon set the highest speed, whatever the user had
+ * chosen, and a user who chose one switched off the protection from heat.
+ *
+ * Return: true for the thermal daemon
+ */
+static bool by_thermal_engine(void)
+{
+	return !strcmp(current->group_leader->comm, "thermal-engine");
+}
+
 static int kgsl_pwrctrl_max_gpuclk_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t count)
@@ -446,6 +469,11 @@ static int kgsl_pwrctrl_max_gpuclk_store(struct device *dev,
 	level = _get_nearest_pwrlevel(pwr, val);
 	if (level < 0)
 		goto done;
+
+	if (!by_thermal_engine()) {
+		set_user_max(device, level);
+		goto done;
+	}
 
 	pwr->thermal_pwrlevel = level;
 
@@ -473,7 +501,8 @@ static int kgsl_pwrctrl_max_gpuclk_show(struct device *dev,
 		return 0;
 	pwr = &device->pwrctrl;
 	return snprintf(buf, PAGE_SIZE, "%d\n",
-			pwr->pwrlevels[pwr->thermal_pwrlevel].gpu_freq);
+			pwr->pwrlevels[by_thermal_engine() ?
+			pwr->thermal_pwrlevel : pwr->max_pwrlevel].gpu_freq);
 }
 
 static int kgsl_pwrctrl_gpuclk_store(struct device *dev,
@@ -1199,7 +1228,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	/* Initialize the user and thermal clock constraints */
 
-	pwr->max_pwrlevel = 0;
+	pwr->max_pwrlevel = pdata->max_level;
 	pwr->min_pwrlevel = pdata->num_levels - 2;
 	pwr->thermal_pwrlevel = 0;
 

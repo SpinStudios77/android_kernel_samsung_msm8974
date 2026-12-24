@@ -23,7 +23,9 @@
 	/* Updated chip ID */
 	qcom,chipid = <0x03030001>;
 
-	qcom,initial-pwrlevel = <1>;
+	qcom,initial-pwrlevel = <2>;
+	/* 600 MHz only if the user chooses it */
+	qcom,max-pwrlevel = <1>;
 
 	/* Updated bus bandwidth requirements */
 	qcom,msm-bus,vectors-KBps =
@@ -49,10 +51,13 @@
 	/*
 	 * The power controller (RPM) sets the clock and the voltage, and it only
 	 * has these speeds: 200 MHz at 0.815 V, 320 MHz at 0.925 V and 550 MHz at
-	 * 1.02 V. It rounds everything else up, so there is no overclocking, and
-	 * a level with another number makes kgsl calculate a wrong load: it
-	 * divides the counted cycles by this clock. The bandwidth to OCMEM counts
-	 * too: more than 3 GB/s forces 320 MHz, more than 5.12 GB/s 550 MHz.
+	 * 1.02 V. It rounds everything else up. A level with another number makes
+	 * kgsl calculate a wrong load: it divides the counted cycles by this
+	 * clock. The bandwidth to OCMEM counts too: more than 3 GB/s forces
+	 * 320 MHz, more than 5.12 GB/s 550 MHz.
+	 *
+	 * The clock driver makes 600 MHz without the RPM, at the voltage for
+	 * 550 MHz (gfx3d_enter_gpll0() in clock-8974.c).
 	 */
 	qcom,gpu-pwrlevels {
 		#address-cells = <1>;
@@ -62,27 +67,34 @@
 
 		qcom,gpu-pwrlevel@0 {
 			reg = <0>;
-			qcom,gpu-freq = <550000000>;
+			qcom,gpu-freq = <600000000>;
 			qcom,bus-freq = <8>;
 			qcom,io-fraction = <33>;
 		};
 
 		qcom,gpu-pwrlevel@1 {
 			reg = <1>;
+			qcom,gpu-freq = <550000000>;
+			qcom,bus-freq = <8>;
+			qcom,io-fraction = <33>;
+		};
+
+		qcom,gpu-pwrlevel@2 {
+			reg = <2>;
 			qcom,gpu-freq = <320000000>;
 			qcom,bus-freq = <5>;
 			qcom,io-fraction = <66>;
 		};
 
-		qcom,gpu-pwrlevel@2 {
-			reg = <2>;
+		qcom,gpu-pwrlevel@3 {
+			reg = <3>;
 			qcom,gpu-freq = <200000000>;
 			qcom,bus-freq = <2>;
 			qcom,io-fraction = <100>;
 		};
 
-		qcom,gpu-pwrlevel@3 {
-			reg = <3>;
+		qcom,gpu-pwrlevel@4 {
+			reg = <4>;
 			qcom,gpu-freq = <27000000>;
 			qcom,bus-freq = <0>;
 			qcom,io-fraction = <0>;

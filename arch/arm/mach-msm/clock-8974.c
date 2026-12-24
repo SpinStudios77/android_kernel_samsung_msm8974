@@ -756,6 +756,155 @@ static struct pll_vote_clk gpll0_clk_src = {
 	},
 };
 
+/*
+ * A GPU clock that the power controller (RPM) doesn't offer
+ *
+ * The RPM owns the clock and the voltage of the GPU. Its fastest speed is
+ * 550 MHz at 1.02 V: MMPLL2, which runs at 1100 MHz, divided by 2. GPLL0 with
+ * its fixed 600 MHz is connected to the same selector, and this processor is
+ * allowed to switch it. The RPM doesn't get to know that, so the voltage stays
+ * the one for 550 MHz. Most chips can do 600 MHz with it, but nobody promised
+ * that: kgsl only asks for this rate if the user has chosen it.
+ */
+#define GFX3D_CFG_RCGR			0x4004
+#define GFX3D_CFG_MMPLL2_DIV2		0x0303
+#define GFX3D_CFG_GPLL0			0x0501
+#define GFX3D_RPM_MAX_RATE		578000000UL
+
+static struct clk_ops clk_ops_gfx3d;
+static bool gfx3d_on_gpll0;
+
+/**
+ * gfx3d_select() - make the GPU's clock selector take another source
+ * @cfg: source and divider, the value for CFG_RCGR
+ *
+ * Both sources have to run. The selector changes without glitches, so the GPU
+ * may be busy.
+ *
+ * Return: 0, or -EBUSY if the selector didn't take it
+ */
+static int gfx3d_select(u32 cfg)
+{
+	u32 cmd;
+	int n;
+
+	writel_relaxed(cfg, MMSS_REG_BASE(GFX3D_CFG_RCGR));
+	/* the update must not come before the new value */
+	mb();
+	cmd = readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR));
+	writel_relaxed(cmd | BIT(0), MMSS_REG_BASE(GFX3D_CMD_RCGR));
+	/* the selector clears the bit when it is done */
+	mb();
+	for (n = 0; n < 500; n++) {
+		if (!(readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR)) & BIT(0)))
+			return 0;
+		udelay(1);
+	}
+	return -EBUSY;
+}
+
+/**
+ * gfx3d_enter_gpll0() - run the GPU at 600 MHz if that is the rate asked for
+ * @rate: the rate asked for; the RPM has done what it can for it
+ *
+ * If anything isn't as expected the GPU just stays at the RPM's rate.
+ */
+static void gfx3d_enter_gpll0(unsigned long rate)
+{
+	int n;
+
+	if (rate <= GFX3D_RPM_MAX_RATE || gfx3d_on_gpll0)
+		return;
+	for (n = 0; readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR)) !=
+			GFX3D_CFG_MMPLL2_DIV2; n++) {
+		if (n == 500) {
+			pr_warn_once("gfx3d: unknown setting %x, no %lu Hz\n",
+				readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR)),
+				rate);
+			return;
+		}
+		udelay(1);
+	}
+	if (clk_prepare_enable(&gpll0_clk_src.c))
+		return;
+	if (gfx3d_select(GFX3D_CFG_GPLL0)) {
+		pr_warn_once("gfx3d: can't switch to GPLL0\n");
+		gfx3d_select(GFX3D_CFG_MMPLL2_DIV2);
+		clk_disable_unprepare(&gpll0_clk_src.c);
+		return;
+	}
+	gfx3d_on_gpll0 = true;
+}
+
+/**
+ * gfx3d_leave_gpll0() - restore the RPM's setting before the RPM gets a request
+ *
+ * It believes that the GPU runs from MMPLL2, so that PLL is still on. Without
+ * this it would do nothing if the next rate is 550 MHz.
+ */
+static void gfx3d_leave_gpll0(void)
+{
+	if (!gfx3d_on_gpll0)
+		return;
+	if (gfx3d_select(GFX3D_CFG_MMPLL2_DIV2))
+		pr_err("gfx3d: can't switch back to MMPLL2\n");
+	clk_disable_unprepare(&gpll0_clk_src.c);
+	gfx3d_on_gpll0 = false;
+}
+
+/**
+ * gfx3d_clk_prepare() - switch the GPU's clock on
+ * @c: the clock
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_clk_prepare(struct clk *c)
+{
+	int rc = clk_ops_rpm.prepare(c);
+
+	if (!rc)
+		gfx3d_enter_gpll0(c->rate);
+	return rc;
+}
+
+/**
+ * gfx3d_clk_unprepare() - switch the GPU's clock off
+ * @c: the clock
+ */
+static void gfx3d_clk_unprepare(struct clk *c)
+{
+	gfx3d_leave_gpll0();
+	clk_ops_rpm.unprepare(c);
+}
+
+/**
+ * gfx3d_clk_set_rate() - change the rate of the GPU's clock
+ * @c: the clock
+ * @rate: new rate in Hz
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_clk_set_rate(struct clk *c, unsigned long rate)
+{
+	int rc;
+
+	gfx3d_leave_gpll0();
+	rc = clk_ops_rpm.set_rate(c, rate);
+	if (!rc && c->prepare_count)
+		gfx3d_enter_gpll0(rate);
+	return rc;
+}
+
+/** gfx3d_clk_init() - let the functions above handle the GPU's clock */
+static void __init gfx3d_clk_init(void)
+{
+	clk_ops_gfx3d = clk_ops_rpm;
+	clk_ops_gfx3d.prepare = gfx3d_clk_prepare;
+	clk_ops_gfx3d.unprepare = gfx3d_clk_unprepare;
+	clk_ops_gfx3d.set_rate = gfx3d_clk_set_rate;
+	gfx3d_clk_src.c.ops = &clk_ops_gfx3d;
+}
+
 static struct pll_vote_clk gpll1_clk_src = {
 	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE_REG,
 	.en_mask = BIT(1),
@@ -6129,6 +6278,8 @@ static void __init msm8974_clock_pre_init(void)
 		msm8974_clock_init_data.size +=
 			ARRAY_SIZE(msm_clocks_8974pro_only);
 	}
+
+	gfx3d_clk_init();
 
 	clk_ops_pixel_clock = clk_ops_pixel;
 	clk_ops_pixel_clock.set_rate = set_rate_pixel;
