@@ -2250,6 +2250,11 @@ static int msm_spi_transfer_one_message(struct spi_master *master,
 	 */
 	if (dd->pdata->is_shared) {
 		if (get_local_resources(dd)) {
+			spin_lock_irqsave(&dd->queue_lock, flags);
+			dd->transfer_pending = 0;
+			spin_unlock_irqrestore(&dd->queue_lock, flags);
+			if (dd->use_rlock)
+				remote_mutex_unlock(&dd->r_lock);
 			mutex_unlock(&dd->core_lock);
 			return -EINVAL;
 		}
@@ -2301,9 +2306,12 @@ static int msm_spi_transfer_one_message(struct spi_master *master,
 	mutex_unlock(&dd->core_lock);
 	if (dd->suspended)
 		wake_up_interruptible(&dd->continue_suspend);
-	status_error = dd->cur_msg->status;
+	/*
+	 * The message is done, dd->cur_msg->status tells how it went. An error
+	 * would make the core finish it once more.
+	 */
 	spi_finalize_current_message(master);
-	return status_error;
+	return 0;
 }
 
 static int msm_spi_prepare_transfer_hardware(struct spi_master *master)
