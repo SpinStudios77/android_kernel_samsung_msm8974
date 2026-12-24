@@ -50,11 +50,13 @@ static noinline void ksu_grab_init_session_keyring(const char *filename)
 
 	// thats surely some exclamation comedy
 	// and now we are sure that this is the key we want
+	rcu_read_lock();
 	struct key *keyring = ksu_get_current_session_keyring();
+	if (keyring)
+		init_session_keyring = key_get(keyring);
+	rcu_read_unlock();
 	if (!keyring)
 		return;
-
-	init_session_keyring = key_get(keyring);
 
 	pr_info("%s: init_session_keyring: 0x%lx \n", __func__, (uintptr_t)init_session_keyring);
 }
