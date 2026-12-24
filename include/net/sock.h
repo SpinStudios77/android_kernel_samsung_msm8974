@@ -1388,6 +1388,24 @@ static inline void sk_wmem_free_skb(struct sock *sk, struct sk_buff *skb)
 	__kfree_skb(skb);
 }
 
+#ifdef CONFIG_LOCKDEP
+/**
+ * lockdep_sock_is_held() - does the current context own a socket?
+ * @csk: the socket
+ *
+ * For rcu_dereference_protected(), which only asks if lockdep is enabled.
+ *
+ * Return: true if it is locked, either by a process or by a softirq
+ */
+static inline bool lockdep_sock_is_held(const struct sock *csk)
+{
+	struct sock *sk = (struct sock *)csk;
+
+	return lockdep_is_held(&sk->sk_lock) ||
+	       lockdep_is_held(&sk->sk_lock.slock);
+}
+#endif
+
 /* Used by processes to "lock" a socket state, so that
  * interrupts and bottom half handlers won't change it
  * from under us. It essentially blocks any incoming
