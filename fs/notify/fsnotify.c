@@ -230,6 +230,15 @@ int fsnotify(struct inode *to_tell, __u32 mask, void *data, int data_is,
 	    !(mnt && test_mask & mnt->mnt_fsnotify_mask))
 		return 0;
 
+	/*
+	 * Every single write() comes along here (FS_MODIFY), and nearly always
+	 * nobody watches the file. The srcu lock only protects the walk through
+	 * the lists, so there is no need for it if both are empty.
+	 */
+	if (hlist_empty(&to_tell->i_fsnotify_marks) &&
+	    (!mnt || hlist_empty(&mnt->mnt_fsnotify_marks)))
+		return 0;
+
 	idx = srcu_read_lock(&fsnotify_mark_srcu);
 
 	if ((mask & FS_MODIFY) ||
