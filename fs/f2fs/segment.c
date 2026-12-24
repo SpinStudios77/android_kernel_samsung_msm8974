@@ -589,6 +589,9 @@ int create_flush_cmd_control(struct f2fs_sb_info *sbi)
 
 	if (SM_I(sbi)->fcc_info) {
 		fcc = SM_I(sbi)->fcc_info;
+		/* a remount comes here as well, one thread is enough */
+		if (fcc->f2fs_issue_flush)
+			return err;
 		goto init_thread;
 	}
 
