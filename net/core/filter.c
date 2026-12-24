@@ -1116,7 +1116,7 @@ EXPORT_SYMBOL_GPL(bpf_prog_create);
  * It also allows for passing a bpf_aux_classic_check_t handler.
  */
 int bpf_prog_create_from_user(struct bpf_prog **pfp, struct sock_fprog *fprog,
-			      bpf_aux_classic_check_t trans)
+			      bpf_aux_classic_check_t trans, bool save_orig)
 {
 	unsigned int fsize = bpf_classic_proglen(fprog);
 	struct bpf_prog *fp;
@@ -1137,9 +1137,14 @@ int bpf_prog_create_from_user(struct bpf_prog **pfp, struct sock_fprog *fprog,
 	fp->len = fprog->len;
 	/* Since unattached filters are not copied back to user
 	 * space through sk_get_filter(), we do not need to hold
-	 * a copy here, and can spare us the work.
+	 * a copy here, and can spare us the work - unless the
+	 * caller wants to look at it.
 	 */
 	fp->orig_prog = NULL;
+	if (save_orig && bpf_prog_store_orig_filter(fp, fprog)) {
+		__bpf_prog_free(fp);
+		return -ENOMEM;
+	}
 
 	/* bpf_prepare_filter() already takes care of freeing
 	 * memory in case something goes wrong.
@@ -1150,6 +1155,16 @@ int bpf_prog_create_from_user(struct bpf_prog **pfp, struct sock_fprog *fprog,
 
 	*pfp = fp;
 	return 0;
+}
+
+/**
+ *	bpf_prog_release_orig - free the classic program that was kept
+ *	@fp: program from bpf_prog_create_from_user() with save_orig
+ */
+void bpf_prog_release_orig(struct bpf_prog *fp)
+{
+	bpf_release_orig_filter(fp);
+	fp->orig_prog = NULL;
 }
 
 void bpf_prog_destroy(struct bpf_prog *fp)

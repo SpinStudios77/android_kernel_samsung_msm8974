@@ -442,12 +442,13 @@ local_restart:
 
 #ifdef CONFIG_SECCOMP
 	tst	r10, #_TIF_SECCOMP
-	bne	__sys_trace
+	bne	__sys_seccomp
 #endif
 
 	tst	r10, #_TIF_SYSCALL_WORK		@ are we tracing syscalls?
 	bne	__sys_trace
 
+__sys_fast:
 	cmp	scno, #NR_syscalls		@ check upper syscall limit
 	adr	lr, BSYM(ret_fast_syscall)	@ return address
 	ldrcc	pc, [tbl, scno, lsl #2]		@ call sys_* routine
@@ -459,6 +460,25 @@ local_restart:
 	bcs	arm_syscall	
 	b	sys_ni_syscall			@ not private func
 ENDPROC(vector_swi)
+
+#ifdef CONFIG_SECCOMP
+	/*
+	 * This task has a filter for system calls, like every app. If it
+	 * always allows this one, go on as if there was no filter.
+	 */
+__sys_seccomp:
+#ifdef CONFIG_SECCOMP_FILTER
+	tst	r10, #_TIF_SYSCALL_WORK
+	bne	__sys_trace
+	mov	r0, scno
+	bl	seccomp_always_allows
+	cmp	r0, #0
+	beq	__sys_trace
+	add	r1, sp, #S_R0 + S_OFF		@ pointer to regs
+	ldmia	r1, {r0 - r3}			@ have to reload r0 - r3
+	b	__sys_fast
+#endif
+#endif
 
 	/*
 	 * This is the really slow path.  We're going to be doing

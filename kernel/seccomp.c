@@ -32,6 +32,9 @@
 #include <linux/tracehook.h>
 #include <linux/uaccess.h>
 
+/* More than there are system calls; the private ones of ARM are far above. */
+#define SECCOMP_CACHE_NR	512
+
 /**
  * struct seccomp_filter - container for seccomp BPF programs
  *
@@ -42,6 +45,8 @@
  * @prev: points to a previously installed, or inherited, filter
  * @len: the number of instructions in the program
  * @insns: the BPF program instructions to evaluate
+ * @allow: system calls that this filter and all before it allow, whatever the
+ *         arguments are, so that nobody has to run them
  *
  * seccomp_filter objects are organized in a tree linked via the @prev
  * pointer.  For any task, it appears to be a singly-linked list starting
@@ -57,6 +62,7 @@ struct seccomp_filter {
 	atomic_t usage;
 	struct seccomp_filter *prev;
 	struct bpf_prog *prog;
+	DECLARE_BITMAP(allow, SECCOMP_CACHE_NR);
 };
 
 /* Limit any path through the tree to 256KB worth of instructions. */
@@ -164,6 +170,103 @@ static int seccomp_check_filter(struct sock_filter *filter, unsigned int flen)
 		}
 	}
 	return 0;
+}
+
+/**
+ * seccomp_is_const_allow - check if filter is constant allow with given data
+ * @fprog: the classic BPF program, already checked
+ * @nr: number of the system call
+ * @arch: architecture of the system call
+ *
+ * Follows the program with only @nr and @arch known. From "seccomp/cache: Add
+ * "emulator" to check if filter is constant allow" by YiFei Zhu and Kees Cook.
+ *
+ * Returns true if it comes to "allow" without looking at anything else.
+ */
+static bool seccomp_is_const_allow(struct sock_fprog_kern *fprog, int nr,
+				   u32 arch)
+{
+	unsigned int reg_value = 0;
+	unsigned int pc;
+	bool op_res;
+
+	for (pc = 0; pc < fprog->len; pc++) {
+		struct sock_filter *insn = &fprog->filter[pc];
+		u16 code = insn->code;
+		u32 k = insn->k;
+
+		switch (code) {
+		case BPF_LD | BPF_W | BPF_ABS:
+			switch (k) {
+			case offsetof(struct seccomp_data, nr):
+				reg_value = nr;
+				break;
+			case offsetof(struct seccomp_data, arch):
+				reg_value = arch;
+				break;
+			default:
+				/* can't optimize (non-constant value load) */
+				return false;
+			}
+			break;
+		case BPF_RET | BPF_K:
+			/* reached return with constant values only, check allow */
+			return k == SECCOMP_RET_ALLOW;
+		case BPF_JMP | BPF_JA:
+			pc += insn->k;
+			break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+		case BPF_JMP | BPF_JGE | BPF_K:
+		case BPF_JMP | BPF_JGT | BPF_K:
+		case BPF_JMP | BPF_JSET | BPF_K:
+			switch (BPF_OP(code)) {
+			case BPF_JEQ:
+				op_res = reg_value == k;
+				break;
+			case BPF_JGE:
+				op_res = reg_value >= k;
+				break;
+			case BPF_JGT:
+				op_res = reg_value > k;
+				break;
+			default:
+				op_res = !!(reg_value & k);
+				break;
+			}
+
+			pc += op_res ? insn->jt : insn->jf;
+			break;
+		case BPF_ALU | BPF_AND | BPF_K:
+			reg_value &= k;
+			break;
+		default:
+			/* can't optimize (unknown insn) */
+			return false;
+		}
+	}
+
+	/* ran off the end of the filter?! */
+	WARN_ON(1);
+	return false;
+}
+
+/**
+ * seccomp_always_allows - does the filter of this task allow a system call
+ *                         whatever its arguments are?
+ * @nr: number of the system call
+ *
+ * Called from the system call entry instead of the slow path. Saying "no" is
+ * always safe, the filter then runs.
+ */
+asmlinkage int notrace seccomp_always_allows(unsigned int nr)
+{
+	struct seccomp_filter *f = ACCESS_ONCE(current->seccomp.filter);
+
+	/* Make sure cross-thread synced filter points somewhere sane. */
+	smp_read_barrier_depends();
+
+	return current->seccomp.mode == SECCOMP_MODE_FILTER && f &&
+		nr < SECCOMP_CACHE_NR && test_bit(nr, f->allow);
 }
 
 /**
@@ -343,7 +446,8 @@ static inline void seccomp_sync_threads(void)
 static struct seccomp_filter *seccomp_prepare_filter(struct sock_fprog *fprog)
 {
 	struct seccomp_filter *sfilter;
-	int ret;
+	u32 arch = syscall_get_arch(current, task_pt_regs(current));
+	int ret, nr;
 
 	if (fprog->len == 0 || fprog->len > BPF_MAXINSNS)
 		return ERR_PTR(-EINVAL);
@@ -367,11 +471,16 @@ static struct seccomp_filter *seccomp_prepare_filter(struct sock_fprog *fprog)
 	       return ERR_PTR(-ENOMEM);
 
 	ret = bpf_prog_create_from_user(&sfilter->prog, fprog,
-				       seccomp_check_filter);
+				       seccomp_check_filter, true);
 	if (ret < 0) {
 	       kfree(sfilter);
 	       return ERR_PTR(ret);
 	}
+
+	for (nr = 0; nr < SECCOMP_CACHE_NR; nr++)
+		if (seccomp_is_const_allow(sfilter->prog->orig_prog, nr, arch))
+			__set_bit(nr, sfilter->allow);
+	bpf_prog_release_orig(sfilter->prog);
 
 	atomic_set(&sfilter->usage, 1);
 
@@ -444,6 +553,10 @@ static long seccomp_attach_filter(unsigned int flags,
 	 * task reference.
 	 */
 	filter->prev = current->seccomp.filter;
+	/* All filters must agree. */
+	if (filter->prev)
+		bitmap_and(filter->allow, filter->allow, filter->prev->allow,
+			   SECCOMP_CACHE_NR);
 	current->seccomp.filter = filter;
 
 	/* Now that the new filter is in place, synchronize to all threads. */
