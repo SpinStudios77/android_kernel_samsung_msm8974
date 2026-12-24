@@ -1187,6 +1187,14 @@ static int parse_cgroupfs_options(char *data, struct cgroup_sb_opts *opts)
 			set_bit(ROOT_NOPREFIX, &opts->flags);
 			continue;
 		}
+		if (!strcmp(token, "cpuset_v2_mode")) {
+			/*
+			 * Android wants cpusets that get their processors
+			 * back when these are online again. Here they always
+			 * do (cpus_requested in kernel/cpuset.c).
+			 */
+			continue;
+		}
 		if (!strcmp(token, "clone_children")) {
 			opts->clone_children = true;
 			continue;
