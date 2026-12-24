@@ -275,6 +275,26 @@ static void kgsl_destroy_ion(struct kgsl_dma_buf_meta *meta)
 	kfree(meta);
 }
 
+/**
+ * kgsl_put_user_pages() - Give back what memdesc_sg_virt() has referenced
+ * @memdesc: Memory descriptor, not mapped for the GPU any more
+ */
+static void kgsl_put_user_pages(struct kgsl_memdesc *memdesc)
+{
+	int i;
+
+	if (memdesc->sg == NULL)
+		return;
+
+	for (i = 0; i < memdesc->sglen; i++) {
+		struct page *page = sg_page(&memdesc->sg[i]);
+
+		if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
+			set_page_dirty_lock(page);
+		put_page(page);
+	}
+}
+
 void
 kgsl_mem_entry_destroy(struct kref *kref)
 {
@@ -298,6 +318,10 @@ kgsl_mem_entry_destroy(struct kref *kref)
 	if (entry->memtype == KGSL_MEM_ENTRY_ION) {
 		entry->memdesc.sg = NULL;
 	}
+
+	if (entry->memtype == KGSL_MEM_ENTRY_USER ||
+			entry->memtype == KGSL_MEM_ENTRY_ASHMEM)
+		kgsl_put_user_pages(&entry->memdesc);
 
 	kgsl_sharedmem_free(&entry->memdesc);
 
@@ -2807,59 +2831,62 @@ err:
 	return ret;
 }
 
+/**
+ * memdesc_sg_virt() - Collect the pages of a process' memory for the GPU
+ * @memdesc: Memory descriptor; its flags say whether the GPU may write
+ * @addr: Page aligned address in the current process
+ * @size: Size in bytes
+ *
+ * The process needs the right to write to the memory if the GPU is to write
+ * there: otherwise an app could change the pages of files it may only read,
+ * such as system libraries. The pages stay referenced until
+ * kgsl_put_user_pages(), so that they can't be given to somebody else while
+ * the GPU still uses them.
+ *
+ * Return: 0, or a negative error code
+ */
 static int memdesc_sg_virt(struct kgsl_memdesc *memdesc,
-	unsigned long paddr, int size)
+	unsigned long addr, int size)
 {
-	int i;
 	int sglen = PAGE_ALIGN(size) / PAGE_SIZE;
+	int write = !(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY);
+	struct page **pages;
+	int i, count, ret = 0;
 
-	memdesc->sg = kgsl_sg_alloc(sglen);
+	if (sglen <= 0)
+		return -EINVAL;
 
-	if (memdesc->sg == NULL)
+	pages = vmalloc(sglen * sizeof(*pages));
+	if (pages == NULL)
 		return -ENOMEM;
 
-	memdesc->sglen = sglen;
-	memdesc->sglen_alloc = sglen;
-
-	sg_init_table(memdesc->sg, sglen);
-
-	spin_lock(&current->mm->page_table_lock);
-
-	for (i = 0; i < sglen; i++, paddr += PAGE_SIZE) {
-		struct page *page;
-		pmd_t *ppmd;
-		pte_t *ppte;
-		pgd_t *ppgd = pgd_offset(current->mm, paddr);
-
-		if (pgd_none(*ppgd) || pgd_bad(*ppgd))
-			goto err;
-
-		ppmd = pmd_offset(pud_offset(ppgd, paddr), paddr);
-		if (pmd_none(*ppmd) || pmd_bad(*ppmd))
-			goto err;
-
-		ppte = pte_offset_map(ppmd, paddr);
-		if (ppte == NULL)
-			goto err;
-
-		page = pfn_to_page(pte_pfn(*ppte));
-		if (!page)
-			goto err;
-
-		sg_set_page(&memdesc->sg[i], page, PAGE_SIZE, 0);
-		pte_unmap(ppte);
+	memdesc->sg = kgsl_sg_alloc(sglen);
+	if (memdesc->sg == NULL) {
+		vfree(pages);
+		return -ENOMEM;
 	}
 
-	spin_unlock(&current->mm->page_table_lock);
+	down_read(&current->mm->mmap_sem);
+	count = get_user_pages(current, current->mm, addr, sglen, write, 0,
+			       pages, NULL);
+	up_read(&current->mm->mmap_sem);
 
-	return 0;
+	if (count == sglen) {
+		memdesc->sglen = sglen;
+		memdesc->sglen_alloc = sglen;
+		sg_init_table(memdesc->sg, sglen);
+		for (i = 0; i < sglen; i++)
+			sg_set_page(&memdesc->sg[i], pages[i], PAGE_SIZE, 0);
+	} else {
+		for (i = 0; i < count; i++)
+			put_page(pages[i]);
+		kgsl_sg_free(memdesc->sg, sglen);
+		memdesc->sg = NULL;
+		ret = count < 0 ? count : -EFAULT;
+	}
 
-err:
-	spin_unlock(&current->mm->page_table_lock);
-	kgsl_sg_free(memdesc->sg,  sglen);
-	memdesc->sg = NULL;
-
-	return -EINVAL;
+	vfree(pages);
+	return ret;
 }
 
 static int kgsl_setup_useraddr(struct kgsl_mem_entry *entry,
@@ -3158,7 +3185,7 @@ static long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 	if (entry->memdesc.size >= SZ_1M)
 		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_1M));
 	else if (entry->memdesc.size >= SZ_64K)
-		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_64));
+		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_64K));
 
 	/* echo back flags */
 	param->flags = entry->memdesc.flags;
@@ -3184,6 +3211,11 @@ static long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 	return result;
 
 error_attach:
+	if (entry->memtype == KGSL_MEM_ENTRY_USER ||
+			entry->memtype == KGSL_MEM_ENTRY_ASHMEM) {
+		kgsl_put_user_pages(&entry->memdesc);
+		kgsl_sg_free(entry->memdesc.sg, entry->memdesc.sglen_alloc);
+	}
 	switch (entry->memtype) {
 	case KGSL_MEM_ENTRY_PMEM:
 	case KGSL_MEM_ENTRY_ASHMEM:
