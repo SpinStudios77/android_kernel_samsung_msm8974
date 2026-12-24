@@ -85,9 +85,21 @@ static void *dload_mode_addr;
 static bool dload_mode_enabled;
 static void *emergency_dload_mode_addr;
 
-/* Download mode master kill-switch */
+/*
+ * Download mode master kill-switch
+ *
+ * With 1 the boot loader waits for a computer that fetches the memory after a
+ * crash or a watchdog reset. On a phone that looks like a dead one: it shows
+ * the logo until somebody holds the power button. Samsung's own kernel only
+ * does that if debugging was enabled in the boot loader (CONFIG_SEC_DEBUG). So
+ * just restart; the log of the crash is in /proc/last_kmsg.
+ */
 static int dload_set(const char *val, struct kernel_param *kp);
+#ifdef CONFIG_SEC_DEBUG
 static int download_mode = 1;
+#else
+static int download_mode;
+#endif
 module_param_call(download_mode, dload_set, param_get_int,
 			&download_mode, 0644);
 static int panic_prep_restart(struct notifier_block *this,
