@@ -172,6 +172,21 @@ static void try_to_fix_pino(struct inode *inode)
 	up_write(&fi->i_sem);
 }
 
+/**
+ * wait_running_checkpoint() - waits until no checkpoint is being written
+ * @sbi: file system
+ *
+ * While a checkpoint is being made, flush_nat_entries() marks its nodes as
+ * checkpointed long before its last block is written. If fsync() finds that
+ * there is nothing to write, somebody else has written the node, and if that
+ * was a checkpoint, it only counts when the checkpoint is complete.
+ */
+static void wait_running_checkpoint(struct f2fs_sb_info *sbi)
+{
+	down_read(&sbi->node_write);
+	up_read(&sbi->node_write);
+}
+
 static int f2fs_do_sync_file(struct file *file, loff_t start, loff_t end,
 						int datasync, bool atomic)
 {
@@ -186,6 +201,7 @@ static int f2fs_do_sync_file(struct file *file, loff_t start, loff_t end,
 		.for_reclaim = 0,
 	};
 	unsigned int seq_id = 0;
+	bool waited = false;
 
 	if (unlikely(f2fs_readonly(inode->i_sb)))
 		return 0;
@@ -219,6 +235,11 @@ static int f2fs_do_sync_file(struct file *file, loff_t start, loff_t end,
 			!exist_written_data(sbi, ino, APPEND_INO)) {
 
 		/* it may call write_inode just prior to fsync */
+		if (need_inode_page_update(sbi, ino))
+			goto go_write;
+
+		/* a new size can be in there */
+		wait_running_checkpoint(sbi);
 		if (need_inode_page_update(sbi, ino))
 			goto go_write;
 
@@ -263,6 +284,13 @@ sync_nodes:
 	if (need_inode_block_update(sbi, ino)) {
 		f2fs_mark_inode_dirty_sync(inode, true);
 		f2fs_write_inode(inode, NULL);
+		goto sync_nodes;
+	}
+
+	/* there was nothing to write for us, so have another look after that */
+	if (!seq_id && !waited) {
+		wait_running_checkpoint(sbi);
+		waited = true;
 		goto sync_nodes;
 	}
 
