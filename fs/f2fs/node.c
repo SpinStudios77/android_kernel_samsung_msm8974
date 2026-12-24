@@ -1475,6 +1475,14 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 		return 0;
 	}
 
+	/*
+	 * A checkpoint can have ended while we waited for node_write. If the
+	 * inode is part of it the mark must not be there, the recovery would
+	 * give up when it finds a new inode that isn't new.
+	 */
+	if (IS_INODE(page) && is_fsync_dnode(page))
+		set_dentry_mark(page, need_dentry_mark(sbi, nid));
+
 	if (atomic && !test_opt(sbi, NOBARRIER))
 		fio.op_flags |= WRITE_FLUSH_FUA;
 
@@ -2375,8 +2383,14 @@ int recover_inode_page(struct f2fs_sb_info *sbi, struct page *page)
 
 	get_node_info(sbi, ino, &old_ni);
 
+	/*
+	 * The checkpoint knows the inode, so there is nothing to create. The
+	 * mark is wrong then: until __write_node_page() decided about it, a
+	 * checkpoint could come in between. Go on, or all other files would be
+	 * lost as well.
+	 */
 	if (unlikely(old_ni.blk_addr != NULL_ADDR))
-		return -EINVAL;
+		return 0;
 retry:
 	ipage = f2fs_grab_cache_page(NODE_MAPPING(sbi), ino, false);
 	if (!ipage) {
