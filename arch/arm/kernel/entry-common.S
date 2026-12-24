@@ -412,7 +412,9 @@ ENTRY(vector_swi)
 #ifdef CONFIG_ALIGNMENT_TRAP
 	ldr	ip, __cr_alignment
 	ldr	ip, [ip]
-	mcr	p15, 0, ip, c1, c0		@ update control register
+	mrc	p15, 0, r8, c1, c0		@ looking is much cheaper than
+	teq	r8, ip				@ writing, and nearly always enough
+	mcrne	p15, 0, ip, c1, c0		@ update control register
 #endif
 	enable_irq
 
