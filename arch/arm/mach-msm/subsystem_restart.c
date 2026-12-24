@@ -1225,6 +1225,21 @@ static int subsys_setup_irqs(struct subsys_device *subsys)
 	return 0;
 }
 
+/**
+ * default_restart_level() - what to do when a part of the chip crashes
+ * @name: name of the part, e.g. "modem"
+ *
+ * As in Samsung's firmware: the audio processor doesn't work properly after
+ * having been restarted alone, so the whole phone restarts. Everything else
+ * (modem, video) is restarted alone. Userspace can change it in sysfs.
+ *
+ * Return: RESET_SOC or RESET_SUBSYS_COUPLED
+ */
+static int default_restart_level(const char *name)
+{
+	return strcmp(name, "adsp") ? RESET_SUBSYS_COUPLED : RESET_SOC;
+}
+
 struct subsys_device *subsys_register(struct subsys_desc *desc)
 {
 	struct subsys_device *subsys;
@@ -1239,6 +1254,7 @@ struct subsys_device *subsys_register(struct subsys_desc *desc)
 	subsys->dev.parent = desc->dev;
 	subsys->dev.bus = &subsys_bus_type;
 	subsys->dev.release = subsys_device_release;
+	subsys->restart_level = default_restart_level(desc->name);
 
 	subsys->notify = subsys_notif_add_subsys(desc->name);
 	subsys->restart_order = update_restart_order(subsys);
