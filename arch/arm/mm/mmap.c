@@ -162,6 +162,34 @@ full_search:
 	}
 }
 
+/**
+ * find_vma_downwards() - find_vma() for an address a little below an area
+ * @mm: memory of a process
+ * @vma: area that ends above @addr
+ * @addr: address
+ *
+ * The searches below go down through all areas of a process, which can be some
+ * thousands. The next one is nearly always the neighbour, so look there before
+ * walking down the whole tree again.
+ *
+ * Return: the lowest area that ends above @addr, like find_vma()
+ */
+static struct vm_area_struct *
+find_vma_downwards(struct mm_struct *mm, struct vm_area_struct *vma,
+		   unsigned long addr)
+{
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		struct vm_area_struct *prev = vma->vm_prev;
+
+		if (!prev || prev->vm_end <= addr)
+			return vma;
+		vma = prev;
+	}
+	return find_vma(mm, addr);
+}
+
 unsigned long
 arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 			const unsigned long len, const unsigned long pgoff,
@@ -241,13 +269,15 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 	if (do_align)
 		addr = COLOUR_ALIGN_DOWN(addr, pgoff);
 
-	do {
+	vma = find_vma(mm, addr);
+	for (;;) {
+		unsigned long start;
+
 		/*
 		 * Lookup failure means no vma is above this address,
 		 * else if new region fits below vma->vm_start,
 		 * return with success:
 		 */
-		vma = find_vma(mm, addr);
 		if (!vma || addr+len <= vma->vm_start)
 			/* remember the address as a hint for next time */
 			return (mm->free_area_cache = addr);
@@ -257,11 +287,15 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 			mm->cached_hole_size = vma->vm_start - addr;
 
 		/* try just below the current vma->vm_start */
-		addr = vma->vm_start - len;
+		start = vma->vm_start;
+		addr = start - len;
 		if (do_align)
 			addr = COLOUR_ALIGN_DOWN(addr, pgoff);
 		/* stop above mmap_min_addr and fall back to bottom-up (see above) */
-	} while (len < vma->vm_start && addr >= mmap_min_addr);
+		if (len >= start || addr < mmap_min_addr)
+			break;
+		vma = find_vma_downwards(mm, vma, addr);
+	}
 
 bottomup:
 	/*
