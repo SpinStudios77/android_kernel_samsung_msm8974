@@ -2186,6 +2186,7 @@ void mdss_dsi_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl, struct dsi_cmd_desc *c
 		cmdreq.flags = CMD_REQ_SINGLE_TX | CMD_CLK_CTRL | CMD_REQ_COMMIT;
 	}else
 		cmdreq.flags = CMD_REQ_COMMIT | CMD_CLK_CTRL;
+	cmdreq.flags |= flag & CMD_REQ_HS_MODE;
 
 	cmdreq.cmds = cmds;
 	cmdreq.cmds_cnt = cnt;

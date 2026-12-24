@@ -279,6 +279,21 @@ void copy_tuning_data_from_adb(char *data1, char *data2)
 }
 #endif
 
+/*
+ * The first packet of settings (0xEB) says how the picture is calculated, the
+ * second one (0xEC) has the tables for it. The panel uses each of them at once:
+ * in transfers of their own, 0.4 ms apart, it drew about 50 lines with the new
+ * calculation and the old tables, a visible flash. So keep them in one transfer
+ * where that was tested; only the last packet of a transfer is marked "last".
+ */
+#if defined(CONFIG_FB_MSM_MIPI_SAMSUNG_OCTA_CMD_FULL_HD_PT_PANEL)
+#define MDNIE_PACKET_LAST	0
+#define MDNIE_TX_FLAGS		CMD_REQ_HS_MODE
+#else
+#define MDNIE_PACKET_LAST	1
+#define MDNIE_TX_FLAGS		0
+#endif
+
 static struct dsi_cmd_desc mdni_tune_cmd[] = {
 #if defined(CONFIG_FB_MSM_MIPI_VIDEO_WVGA_NT35502_PT_PANEL)
 	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0, sizeof(cmd_enable)}, cmd_enable},
@@ -289,12 +304,12 @@ static struct dsi_cmd_desc mdni_tune_cmd[] = {
 	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0, sizeof(tune_data5)}, tune_data5},
 	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0, sizeof(cmd_disable)}, cmd_disable},
 #else
-	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0,
+	{{DTYPE_DCS_LWRITE, MDNIE_PACKET_LAST, 0, 0, 0,
 		sizeof(level1_key)}, level1_key},
-	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0,
+	{{DTYPE_DCS_LWRITE, MDNIE_PACKET_LAST, 0, 0, 0,
 		sizeof(level2_key)}, level2_key},
 
-	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0,
+	{{DTYPE_DCS_LWRITE, MDNIE_PACKET_LAST, 0, 0, 0,
 		sizeof(tune_data1)}, tune_data1},
 	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0,
 		sizeof(tune_data2)}, tune_data2},
@@ -421,7 +436,7 @@ void sending_tuning_cmd(void)
 #if defined(CONFIG_FB_MSM_MIPI_MAGNA_OCTA_VIDEO_WXGA_PT_DUAL_PANEL)
 	mdss_dsi_cmds_send(ctrl_pdata, mdni_tune_cmd, ARRAY_SIZE(mdni_tune_cmd), CMD_REQ_SINGLE_TX);
 #else
-	mdss_dsi_cmds_send(ctrl_pdata, mdni_tune_cmd, ARRAY_SIZE(mdni_tune_cmd), 0);
+	mdss_dsi_cmds_send(ctrl_pdata, mdni_tune_cmd, ARRAY_SIZE(mdni_tune_cmd), MDNIE_TX_FLAGS);
 #endif
 #endif
 
