@@ -33,6 +33,21 @@ static inline struct key *ksu_get_current_session_keyring() { return rcu_derefer
 static inline struct key *ksu_get_current_session_keyring() { return rcu_dereference(current->cred->tgcred->session_keyring); }
 #endif
 
+/**
+ * ksu_has_session_keyring() - does the current process have a session keyring?
+ *
+ * Return: true if it has one
+ */
+static inline bool ksu_has_session_keyring(void)
+{
+	bool has;
+
+	rcu_read_lock();
+	has = ksu_get_current_session_keyring() != NULL;
+	rcu_read_unlock();
+	return has;
+}
+
 __attribute__((cold))
 static noinline void ksu_grab_init_session_keyring(const char *filename)
 {
@@ -69,7 +84,7 @@ static noinline struct file *ksu_filp_open_compat(const char *filename, int flag
 	if (!(current->flags & PF_KTHREAD))
 		goto filp_open;
 
-	if (!!ksu_get_current_session_keyring())
+	if (ksu_has_session_keyring())
 		goto filp_open;
 	
 	if (!!!init_session_keyring)
