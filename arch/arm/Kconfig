@@ -168,10 +168,14 @@ config ARM_TICKET_LOCKS
 
 config RWSEM_GENERIC_SPINLOCK
 	bool
-	default y
+	default y if !RWSEM_XCHGADD_ALGORITHM
 
 config RWSEM_XCHGADD_ALGORITHM
 	bool
+	default y if CPU_V7
+	help
+	  Read/write semaphores whose fast paths are single atomic operations
+	  (asm/rwsem.h) instead of a spin lock around every access.
 
 config ARCH_HAS_ILOG2_U32
 	bool
