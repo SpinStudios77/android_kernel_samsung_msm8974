@@ -175,32 +175,49 @@ static inline void arch_spin_unlock(arch_spinlock_t *lock)
 
 #define arch_spin_lock_flags(lock, flags) arch_spin_lock(lock)
 
+/*
+ * Whoever waits here polls the lock word instead of sleeping with WFE. A WFE
+ * needs a dsb and a sev with every single unlock, and that costs about as much
+ * as the rest of the lock (Krait 400: 20 to 30 ns), while hardly any lock ever
+ * has somebody waiting for it, and then only for a very short time.
+ */
+
+/**
+ * arch_spin_wait_ticket() - wait until a ticket is served
+ * @lock:   the lock
+ * @ticket: number that was drawn, in the lower half
+ */
+static inline void arch_spin_wait_ticket(arch_spinlock_t *lock, u32 ticket)
+{
+	while ((ACCESS_ONCE(lock->lock) >> TICKET_SHIFT) !=
+	       (ticket & TICKET_MASK))
+		cpu_relax();
+}
+
+/**
+ * arch_spin_lock() - take a lock, wait for it if somebody has it
+ * @lock: the lock
+ */
 static inline void arch_spin_lock(arch_spinlock_t *lock)
 {
-	unsigned long tmp, ticket, next_ticket;
-	unsigned long fixup = msm_krait_need_wfe_fixup;
+	unsigned long tmp;
+	u32 ticket, next_ticket;
 
-	/* Grab the next ticket and wait for it to be "served" */
+	/* Grab the next ticket ... */
 	__asm__ __volatile__(
 "1:	ldrex	%[ticket], [%[lockaddr]]\n"
 "	uadd16	%[next_ticket], %[ticket], %[val1]\n"
 "	strex	%[tmp], %[next_ticket], [%[lockaddr]]\n"
 "	teq	%[tmp], #0\n"
-"	bne	1b\n"
-"	uxth	%[ticket], %[ticket]\n"
-"2:\n"
-#ifdef CONFIG_CPU_32v6K
-"	beq	3f\n"
-	WFE_SAFE("%[fixup]", "%[tmp]")
-"3:\n"
-#endif
-"	ldr	%[tmp], [%[lockaddr]]\n"
-"	cmp	%[ticket], %[tmp], lsr #16\n"
-"	bne	2b"
+"	bne	1b"
 	: [ticket]"=&r" (ticket), [tmp]"=&r" (tmp),
-	  [next_ticket]"=&r" (next_ticket), [fixup]"+r" (fixup)
+	  [next_ticket]"=&r" (next_ticket)
 	: [lockaddr]"r" (&lock->lock), [val1]"r" (1)
-	: "cc");
+	: "cc", "memory");
+
+	/* ... which nearly always is already being served */
+	if (unlikely((ticket >> TICKET_SHIFT) != (ticket & TICKET_MASK)))
+		arch_spin_wait_ticket(lock, ticket);
 	smp_mb();
 }
 
@@ -226,49 +243,36 @@ static inline int arch_spin_trylock(arch_spinlock_t *lock)
 	return !tmp;
 }
 
+/**
+ * arch_spin_unlock() - give a lock back
+ * @lock: the lock, held by this processor
+ *
+ * Only the owner writes the upper half (now_serving), so a plain write is
+ * enough. It makes a processor that is just drawing a ticket start over.
+ */
 static inline void arch_spin_unlock(arch_spinlock_t *lock)
 {
-	unsigned long ticket, tmp;
+#ifdef __ARMEB__
+	u16 *serving = (u16 *)&lock->lock;
+#else
+	u16 *serving = (u16 *)&lock->lock + 1;
+#endif
 
 	smp_mb();
-
-	/* Bump now_serving by 1 */
-	__asm__ __volatile__(
-"1:	ldrex	%[ticket], [%[lockaddr]]\n"
-"	uadd16	%[ticket], %[ticket], %[serving1]\n"
-"	strex	%[tmp], %[ticket], [%[lockaddr]]\n"
-"	teq	%[tmp], #0\n"
-"	bne	1b"
-	: [ticket]"=&r" (ticket), [tmp]"=&r" (tmp)
-	: [lockaddr]"r" (&lock->lock), [serving1]"r" (0x00010000)
-	: "cc");
-	dsb_sev();
+	ACCESS_ONCE(*serving) = *serving + 1;
 }
 
+/**
+ * arch_spin_unlock_wait() - wait until nobody holds or waits for a lock
+ * @lock: the lock
+ */
 static inline void arch_spin_unlock_wait(arch_spinlock_t *lock)
 {
-	unsigned long ticket, tmp, fixup = msm_krait_need_wfe_fixup;
+	u32 val;
 
-	/* Wait for now_serving == next_ticket */
-	__asm__ __volatile__(
-#ifdef CONFIG_CPU_32v6K
-"	cmpne	%[lockaddr], %[lockaddr]\n"
-"1:\n"
-"	beq	2f\n"
-	WFE_SAFE("%[fixup]", "%[tmp]")
-"2:\n"
-#else
-"1:\n"
-#endif
-"	ldr	%[ticket], [%[lockaddr]]\n"
-"	eor	%[ticket], %[ticket], %[ticket], lsr #16\n"
-"	uxth	%[ticket], %[ticket]\n"
-"	cmp	%[ticket], #0\n"
-"	bne	1b"
-	: [ticket]"=&r" (ticket), [tmp]"=&r" (tmp),
-	  [fixup]"+r" (fixup)
-	: [lockaddr]"r" (&lock->lock)
-	: "cc");
+	while (val = ACCESS_ONCE(lock->lock),
+	       (val >> TICKET_SHIFT) != (val & TICKET_MASK))
+		cpu_relax();
 }
 
 static inline int arch_spin_is_locked(arch_spinlock_t *lock)
