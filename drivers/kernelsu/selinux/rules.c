@@ -51,6 +51,10 @@ static inline rwlock_t *ksu_get_policy_rwlock() { return NULL; }
  * task gets to run on this CPU and does one, the writer never runs again to release the
  * lock, and soon all CPUs spin.
  *
+ * The same goes for softirqs: the network code checks permissions and asks for labels in
+ * them (sock_rcv_skb, conntrack events). Interrupts can't be turned off as well, because the
+ * allocator turns them on again when it's allowed to wait.
+ *
  * The policy code allocates with GFP_KERNEL, which may sleep to reclaim memory.
  * PF_MEMALLOC makes the allocator use the reserves instead.
  *
@@ -61,7 +65,7 @@ static unsigned int ksu_policy_write_lock(rwlock_t *lock)
 	unsigned int old_flag = current->flags & PF_MEMALLOC;
 
 	current->flags |= PF_MEMALLOC;
-	write_lock(lock);
+	write_lock_bh(lock);
 
 	return old_flag;
 }
@@ -73,7 +77,7 @@ static unsigned int ksu_policy_write_lock(rwlock_t *lock)
  */
 static void ksu_policy_write_unlock(rwlock_t *lock, unsigned int old_flag)
 {
-	write_unlock(lock);
+	write_unlock_bh(lock);
 	current->flags = (current->flags & ~PF_MEMALLOC) | old_flag;
 }
 
