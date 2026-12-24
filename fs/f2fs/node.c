@@ -1426,6 +1426,25 @@ continue_unlock:
 	return last_page;
 }
 
+/**
+ * clear_last_fsync() - the last block of a file won't have the fsync mark
+ * @sbi: file system
+ * @ino: the file
+ *
+ * need_inode_block_update() returns true from now on.
+ */
+static void clear_last_fsync(struct f2fs_sb_info *sbi, nid_t ino)
+{
+	struct f2fs_nm_info *nm_i = NM_I(sbi);
+	struct nat_entry *e;
+
+	down_write(&nm_i->nat_tree_lock);
+	e = __lookup_nat_cache(nm_i, ino);
+	if (e)
+		set_nat_flag(e, HAS_LAST_FSYNC, false);
+	up_write(&nm_i->nat_tree_lock);
+}
+
 static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 				struct writeback_control *wbc, unsigned int *seq_id)
 {
@@ -1485,6 +1504,14 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 
 	if (atomic && !test_opt(sbi, NOBARRIER))
 		fio.op_flags |= WRITE_FLUSH_FUA;
+
+	/*
+	 * An fsync() of this file doesn't find the page any more as soon as it's
+	 * under writeback, and takes it that there is nothing left to do unless
+	 * it learns that this block doesn't count. set_node_addr() is too late.
+	 */
+	if (IS_DNODE(page) && is_cold_node(page) && !is_fsync_dnode(page))
+		clear_last_fsync(sbi, ino_of_node(page));
 
 	set_page_writeback(page);
 
