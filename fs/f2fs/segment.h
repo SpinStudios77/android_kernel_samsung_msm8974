@@ -708,11 +708,37 @@ static inline void set_to_next_sit(struct sit_info *sit_i, unsigned int start)
 #endif
 }
 
+/**
+ * f2fs_uptime() - seconds since the device was started, including suspend
+ *
+ * Not the time of day: that one jumps. The hardware clock of these phones can't
+ * be set, it starts in 2014, and Android corrects the time after /data was
+ * mounted. So the elapsed time in the checkpoint grew by almost 13 years with
+ * every start, and fsck.f2fs checks everything once 30 days have passed since
+ * the last time: half a minute or more, whenever the phone was switched on. The
+ * cleaning also looks at the age of the data.
+ *
+ * Return: the seconds
+ */
+static inline unsigned long long f2fs_uptime(void)
+{
+	struct timespec ts = get_monotonic_coarse();
+
+	monotonic_to_bootbased(&ts);
+	return ts.tv_sec;
+}
+
+/**
+ * get_mtime() - how long has this filesystem been mounted in its life?
+ * @sbi: the filesystem
+ *
+ * Return: seconds
+ */
 static inline unsigned long long get_mtime(struct f2fs_sb_info *sbi)
 {
 	struct sit_info *sit_i = SIT_I(sbi);
-	return sit_i->elapsed_time + CURRENT_TIME_SEC.tv_sec -
-						sit_i->mounted_time;
+
+	return sit_i->elapsed_time + f2fs_uptime() - sit_i->mounted_time;
 }
 
 static inline void set_summary(struct f2fs_summary *sum, nid_t nid,
