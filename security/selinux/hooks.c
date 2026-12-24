@@ -3142,6 +3142,38 @@ static int selinux_revalidate_file_permission(struct file *file, int mask)
 			     file_mask_to_av(inode->i_mode, mask));
 }
 
+/**
+ * selinux_remember_file_permission() - save checks of the next accesses
+ * @file: file that current was just allowed to use
+ *
+ * selinux_dentry_open() checks everything a file is opened for and remembers
+ * for which label and policy that was, so that selinux_file_permission() has
+ * nothing to do. Pipes and sockets are never opened that way, and after a new
+ * policy was loaded that is out of date for all files, so there every read()
+ * and write() looked up the same permission again.
+ *
+ * If current is the one who opened the file, and may do all it was opened for,
+ * the same can be remembered here. If not, nothing changes: each access is
+ * checked for itself, and refused and logged if necessary.
+ */
+static void selinux_remember_file_permission(struct file *file)
+{
+	struct file_security_struct *fsec = file->f_security;
+	struct inode *inode = file->f_path.dentry->d_inode;
+	struct inode_security_struct *isec = inode->i_security;
+	u32 isid = isec->sid, seqno = avc_policy_seqno();
+	struct av_decision avd;
+
+	if (current_sid() != fsec->sid)
+		return;
+	if (!IS_PRIVATE(inode) &&
+	    avc_has_perm_noaudit(fsec->sid, isid, isec->sclass,
+				 file_to_av(file), AVC_STRICT, &avd))
+		return;
+	fsec->isid = isid;
+	fsec->pseqno = seqno;
+}
+
 static int selinux_file_permission(struct file *file, int mask)
 {
 	struct inode *inode = file->f_path.dentry->d_inode;
@@ -3163,7 +3195,10 @@ static int selinux_file_permission(struct file *file, int mask)
 		/* No change since dentry_open check. */
 		return 0;
 
-	return selinux_revalidate_file_permission(file, mask);
+	ret = selinux_revalidate_file_permission(file, mask);
+	if (!ret)
+		selinux_remember_file_permission(file);
+	return ret;
 }
 
 static int selinux_file_alloc_security(struct file *file)
