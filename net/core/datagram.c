@@ -127,12 +127,21 @@ out_noerr:
 	goto out;
 }
 
-static int skb_set_peeked(struct sk_buff *skb)
+/**
+ * skb_set_peeked() - marks a packet as looked at
+ * @skb: packet in the receive queue, the lock of the queue is held
+ *
+ * A packet that others use as well is replaced by a copy in the queue. The caller has
+ * to go on with the packet that is returned, the old one may be gone.
+ *
+ * Return: the packet to use, or an error pointer
+ */
+static struct sk_buff *skb_set_peeked(struct sk_buff *skb)
 {
 	struct sk_buff *nskb;
 
 	if (skb->peeked)
-		return 0;
+		return skb;
 
 	/* We have to unshare an skb before modifying it. */
 	if (!skb_shared(skb))
@@ -140,7 +149,7 @@ static int skb_set_peeked(struct sk_buff *skb)
 
 	nskb = skb_clone(skb, GFP_ATOMIC);
 	if (!nskb)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
 	skb->prev->next = nskb;
 	skb->next->prev = nskb;
@@ -153,7 +162,7 @@ static int skb_set_peeked(struct sk_buff *skb)
 done:
 	skb->peeked = 1;
 
-	return 0;
+	return skb;
 }
 
 /**
@@ -221,9 +230,11 @@ struct sk_buff *__skb_recv_datagram(struct sock *sk, unsigned flags,
 					continue;
 				}
 
-				error = skb_set_peeked(skb);
-				if (error)
+				skb = skb_set_peeked(skb);
+				if (IS_ERR(skb)) {
+					error = PTR_ERR(skb);
 					goto unlock_err;
+				}
 
 				atomic_inc(&skb->users);
 			} else
