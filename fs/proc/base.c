@@ -3007,6 +3007,118 @@ static int proc_pid_personality(struct seq_file *m, struct pid_namespace *ns,
 static const struct file_operations proc_task_operations;
 static const struct inode_operations proc_task_inode_operations;
 
+/**
+ * timerslack_ns_write() - set by how much the timers of a task may be late
+ * @file:   /proc/<pid>/timerslack_ns
+ * @buf:    nanoseconds as text, 0 for the default of the task
+ * @count:  length
+ * @offset: not used
+ *
+ * Android gives programs in the background 40 ms with it, so that the processor
+ * can do more at once and sleep longer. From upstream, 5de23d435e88 ("proc: add
+ * /proc/<pid>/timerslack_ns interface") by John Stultz.
+ *
+ * Return: @count, or a negative error
+ */
+static ssize_t timerslack_ns_write(struct file *file, const char __user *buf,
+				   size_t count, loff_t *offset)
+{
+	struct inode *inode = file->f_path.dentry->d_inode;
+	struct task_struct *p;
+	unsigned long slack_ns;
+	int err;
+
+	err = kstrtoul_from_user(buf, count, 10, &slack_ns);
+	if (err < 0)
+		return err;
+
+	p = get_proc_task(inode);
+	if (!p)
+		return -ESRCH;
+
+	if (p != current) {
+		if (!capable(CAP_SYS_NICE)) {
+			count = -EPERM;
+			goto out;
+		}
+
+		err = security_task_setscheduler(p);
+		if (err) {
+			count = err;
+			goto out;
+		}
+	}
+
+	task_lock(p);
+	if (slack_ns == 0)
+		p->timer_slack_ns = p->default_timer_slack_ns;
+	else
+		p->timer_slack_ns = slack_ns;
+	task_unlock(p);
+
+out:
+	put_task_struct(p);
+
+	return count;
+}
+
+/**
+ * timerslack_ns_show() - show by how much the timers of a task may be late
+ * @m: output
+ * @v: not used
+ *
+ * Return: 0 or a negative error
+ */
+static int timerslack_ns_show(struct seq_file *m, void *v)
+{
+	struct inode *inode = m->private;
+	struct task_struct *p;
+	int err = 0;
+
+	p = get_proc_task(inode);
+	if (!p)
+		return -ESRCH;
+
+	if (p != current) {
+		if (!capable(CAP_SYS_NICE)) {
+			err = -EPERM;
+			goto out;
+		}
+		err = security_task_getscheduler(p);
+		if (err)
+			goto out;
+	}
+
+	task_lock(p);
+	seq_printf(m, "%lu\n", p->timer_slack_ns);
+	task_unlock(p);
+
+out:
+	put_task_struct(p);
+
+	return err;
+}
+
+/**
+ * timerslack_ns_open() - open /proc/<pid>/timerslack_ns
+ * @inode: inode of the file
+ * @filp:  the open file
+ *
+ * Return: 0 or a negative error
+ */
+static int timerslack_ns_open(struct inode *inode, struct file *filp)
+{
+	return single_open(filp, timerslack_ns_show, inode);
+}
+
+static const struct file_operations proc_pid_set_timerslack_ns_operations = {
+	.open		= timerslack_ns_open,
+	.read		= seq_read,
+	.write		= timerslack_ns_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static const struct pid_entry tgid_base_stuff[] = {
 	DIR("task",       S_IRUGO|S_IXUGO, proc_task_inode_operations, proc_task_operations),
 	DIR("fd",         S_IRUSR|S_IXUSR, proc_fd_inode_operations, proc_fd_operations),
@@ -3096,6 +3208,8 @@ static const struct pid_entry tgid_base_stuff[] = {
 #ifdef CONFIG_HARDWALL
 	INF("hardwall",   S_IRUGO, proc_pid_hardwall),
 #endif
+	REG("timerslack_ns", S_IRUGO|S_IWUGO,
+	    proc_pid_set_timerslack_ns_operations),
 };
 
 static int proc_tgid_base_readdir(struct file * filp,
