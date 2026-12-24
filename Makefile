@@ -420,6 +420,11 @@ KBUILD_CFLAGS   := -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs \
 
 KBUILD_AFLAGS_KERNEL :=
 KBUILD_CFLAGS_KERNEL :=
+
+# Android's gcc makes position independent code by default. The kernel is linked
+# to a fixed address, so the detour over the global offset table only costs time.
+# (Not in KBUILD_CFLAGS_KERNEL: that comes last, and some parts need -fpic.)
+KBUILD_CFLAGS	+= -fno-pic
 KBUILD_AFLAGS   := -D__ASSEMBLY__ $(CLANG_FLAGS)
 KBUILD_AFLAGS_MODULE  := -DMODULE
 KBUILD_CFLAGS_MODULE  := -DMODULE -fno-pic
