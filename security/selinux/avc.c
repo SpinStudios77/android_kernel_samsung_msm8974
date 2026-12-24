@@ -29,13 +29,19 @@
 #include <linux/ip.h>
 #include <linux/audit.h>
 #include <linux/ipv6.h>
+#include <linux/jhash.h>
 #include <net/ipv6.h>
 #include "avc.h"
 #include "avc_ss.h"
 #include "classmap.h"
 
-#define AVC_CACHE_SLOTS			512
-#define AVC_DEF_CACHE_THRESHOLD		512
+/*
+ * Android 16 needs 1400 answers and more while apps are started and used. With
+ * room for 512 of them the cache threw away what was needed next: 900 misses
+ * for a single start of an app, and each one asks the whole policy.
+ */
+#define AVC_CACHE_SLOTS			2048
+#define AVC_DEF_CACHE_THRESHOLD		4096
 #define AVC_CACHE_RECLAIM		16
 
 #ifdef CONFIG_SECURITY_SELINUX_AVC_STATS
@@ -104,7 +110,7 @@ static struct kmem_cache *avc_xperms_cachep;
 
 static inline int avc_hash(u32 ssid, u32 tsid, u16 tclass)
 {
-	return (ssid ^ (tsid<<2) ^ (tclass<<4)) & (AVC_CACHE_SLOTS - 1);
+	return jhash_3words(ssid, tsid, tclass, 0) & (AVC_CACHE_SLOTS - 1);
 }
 
 /**
