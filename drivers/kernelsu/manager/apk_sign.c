@@ -50,22 +50,53 @@ static int ksu_sha256(const unsigned char *data, unsigned int datalen,
 	return ret;
 }
 
+/**
+ * read_all() - read from a file, and fail if it ends too early
+ * @fp: file
+ * @buf: receives the data
+ * @size: number of bytes
+ * @pos: position in the file, moved behind the data
+ *
+ * Return: true if all bytes were read
+ */
+static bool read_all(struct file *fp, void *buf, size_t size, loff_t *pos)
+{
+	return kernel_read(fp, buf, size, pos) == size;
+}
+
+/**
+ * check_block() - compare the certificate of a v2 signature block
+ * @fp: APK
+ * @size4: scratch variable of the caller, the length that was read last
+ * @pos: position in the file, behind the id of the block
+ * @offset: bytes of the block that were read, updated
+ * @expected_size: size of the certificate
+ * @expected_sha256: its SHA-256 as a hex string
+ *
+ * Return: true if the first certificate is the expected one
+ */
 static bool check_block(struct file *fp, u32 *size4, loff_t *pos, u32 *offset,
 			unsigned expected_size, const char *expected_sha256)
 {
-	kernel_read(fp, size4, 0x4, pos); // signer-sequence length
-	kernel_read(fp, size4, 0x4, pos); // signer length
-	kernel_read(fp, size4, 0x4, pos); // signed data length
+	if (!read_all(fp, size4, 0x4, pos)) // signer-sequence length
+		return false;
+	if (!read_all(fp, size4, 0x4, pos)) // signer length
+		return false;
+	if (!read_all(fp, size4, 0x4, pos)) // signed data length
+		return false;
 
 	*offset += 0x4 * 3;
 
-	kernel_read(fp, size4, 0x4, pos); // digests-sequence length
+	if (!read_all(fp, size4, 0x4, pos)) // digests-sequence length
+		return false;
 
 	*pos += *size4;
 	*offset += 0x4 + *size4;
 
-	kernel_read(fp, size4, 0x4, pos); // certificates length
-	kernel_read(fp, size4, 0x4, pos); // certificate length
+	if (!read_all(fp, size4, 0x4, pos)) // certificates length
+		return false;
+	if (!read_all(fp, size4, 0x4, pos)) // certificate length
+		return false;
 	*offset += 0x4 * 2;
 
 	if (*size4 == expected_size) {
@@ -80,7 +111,10 @@ static bool check_block(struct file *fp, u32 *size4, loff_t *pos, u32 *offset,
 			pr_info("cert length overlimit\n");
 			return false;
 		}
-		kernel_read(fp, cert, *size4, pos);
+		if (!read_all(fp, cert, *size4, pos)) {
+			pr_info("read cert failed\n");
+			return false;
+		}
 		unsigned char digest[SHA256_DIGEST_SIZE];
 		if (ksu_sha256(cert, *size4, digest) < 0 ) {
 			pr_info("sha256 error\n");
@@ -153,6 +187,18 @@ static bool has_v1_signature_file(struct file *fp)
 	return false;
 }
 
+/**
+ * check_v2_signature() - is an app signed with a certain certificate?
+ * @path: path of the APK
+ * @expected_size: size of the certificate
+ * @expected_sha256: its SHA-256 as a hex string
+ *
+ * The APK must have exactly one v2 signature and no other one: Android only
+ * checks the newest kind of signature it finds, so an app could carry the
+ * certificate of the manager in a v2 block nobody looks at.
+ *
+ * Return: true if it is
+ */
 static __always_inline bool check_v2_signature(char *path,
 					       unsigned expected_size,
 					       const char *expected_sha256)
@@ -165,8 +211,6 @@ static __always_inline bool check_v2_signature(char *path,
 
 	bool v2_signing_valid = false;
 	int v2_signing_blocks = 0;
-	bool v3_signing_exist = false;
-	bool v3_1_signing_exist = false;
 
 	int i;
 
@@ -216,17 +260,20 @@ static __always_inline bool check_v2_signature(char *path,
 
 	pos += 12;
 	// offset
-	kernel_read(fp, &size4, 0x4, &pos);
+	if (!read_all(fp, &size4, 0x4, &pos))
+		goto clean;
 	pos = size4 - 0x18;
 
-	kernel_read(fp, &size8, 0x8, &pos);
-	kernel_read(fp, buffer, 0x10, &pos);
+	if (!read_all(fp, &size8, 0x8, &pos) ||
+	    !read_all(fp, buffer, 0x10, &pos))
+		goto clean;
 	if (memcmp(buffer, "APK Sig Block 42", 16)) {
 		goto clean;
 	}
 
 	pos = size4 - (size8 + 0x8);
-	kernel_read(fp, &size_of_block, 0x8, &pos);
+	if (!read_all(fp, &size_of_block, 0x8, &pos))
+		goto clean;
 	if (size_of_block != size8) {
 		goto clean;
 	}
@@ -235,27 +282,27 @@ static __always_inline bool check_v2_signature(char *path,
 	while (loop_count++ < 10) {
 		uint32_t id;
 		uint32_t offset;
-		kernel_read(fp, &size8, 0x8, &pos); // sequence length
+		if (!read_all(fp, &size8, 0x8, &pos)) { // sequence length
+			v2_signing_valid = false;
+			goto clean;
+		}
 		if (size8 == size_of_block) {
 			break;
 		}
-		kernel_read(fp, &id, 0x4, &pos); // id
+		if (!read_all(fp, &id, 0x4, &pos)) { // id
+			v2_signing_valid = false;
+			goto clean;
+		}
 		offset = 4;
 		if (id == 0x7109871au) {
 			v2_signing_blocks++;
 			v2_signing_valid =
 				check_block(fp, &size4, &pos, &offset,
 					    expected_size, expected_sha256);
-		} else if (id == 0xf05368c0u) {
-			// http://aospxref.com/android-14.0.0_r2/xref/frameworks/base/core/java/android/util/apk/ApkSignatureSchemeV3Verifier.java#73
-			v3_signing_exist = true;
-		} else if (id == 0x1b93ad61u) {
-			// http://aospxref.com/android-14.0.0_r2/xref/frameworks/base/core/java/android/util/apk/ApkSignatureSchemeV3Verifier.java#74
-			v3_1_signing_exist = true;
-		} else {
-#ifdef CONFIG_KSU_DEBUG
-			pr_info("Unknown id: 0x%08x\n", id);
-#endif
+		} else if (id != 0x42726577u) { // padding for verity is fine
+			pr_info("Unexpected signature block id: 0x%08x\n", id);
+			v2_signing_valid = false;
+			goto clean;
 		}
 		pos += (size8 - offset);
 	}
@@ -278,13 +325,6 @@ static __always_inline bool check_v2_signature(char *path,
 	}
 clean:
 	filp_close(fp, 0);
-
-	if (v3_signing_exist || v3_1_signing_exist) {
-#ifdef CONFIG_KSU_DEBUG
-		pr_err("Unexpected v3 signature scheme found!\n");
-#endif
-		return false;
-	}
 
 	return v2_signing_valid;
 }
