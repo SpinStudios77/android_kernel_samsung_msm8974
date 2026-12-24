@@ -134,6 +134,45 @@ static bool check_block(struct file *fp, u32 *size4, loff_t *pos, u32 *offset,
 	return false;
 }
 
+/**
+ * check_exact_block() - compare a whole v2 signature block
+ * @fp: APK
+ * @pos: position in the file, behind the id of the block, updated
+ * @offset: bytes of the block that were read, updated
+ * @size: size of the block without its id
+ * @expected_size: size of the expected one
+ * @expected_sha256: its SHA-256 as a hex string
+ *
+ * The block has the digest of everything in the APK, and Android has compared
+ * that when it installed the app. So this accepts one single app, no matter who
+ * else has the key that it is signed with.
+ *
+ * Return: true if it is the expected block
+ */
+static bool check_exact_block(struct file *fp, loff_t *pos, u32 *offset,
+			      u64 size, unsigned expected_size,
+			      const char *expected_sha256)
+{
+	unsigned char digest[SHA256_DIGEST_SIZE];
+	char hash_str[SHA256_DIGEST_SIZE * 2 + 1] = { 0 };
+	bool same;
+	char *block;
+
+	if (size != expected_size)
+		return false;
+	block = kmalloc(size, GFP_KERNEL);
+	if (!block)
+		return false;
+	same = read_all(fp, block, size, pos) &&
+	       ksu_sha256(block, size, digest) >= 0;
+	kfree(block);
+	if (!same)
+		return false;
+	*offset += size;
+	bin2hex(hash_str, digest, SHA256_DIGEST_SIZE);
+	return !strcmp(expected_sha256, hash_str);
+}
+
 struct zip_entry_header {
 	uint32_t signature;
 	uint16_t version;
@@ -190,7 +229,8 @@ static bool has_v1_signature_file(struct file *fp)
 /**
  * check_v2_signature() - is an app signed with a certain certificate?
  * @path: path of the APK
- * @expected_size: size of the certificate
+ * @exact: compare the whole signature block, see check_exact_block()
+ * @expected_size: size of the certificate or of the block
  * @expected_sha256: its SHA-256 as a hex string
  *
  * The APK must have exactly one v2 signature and no other one: Android only
@@ -199,7 +239,7 @@ static bool has_v1_signature_file(struct file *fp)
  *
  * Return: true if it is
  */
-static __always_inline bool check_v2_signature(char *path,
+static __always_inline bool check_v2_signature(char *path, bool exact,
 					       unsigned expected_size,
 					       const char *expected_sha256)
 {
@@ -296,7 +336,10 @@ static __always_inline bool check_v2_signature(char *path,
 		offset = 4;
 		if (id == 0x7109871au) {
 			v2_signing_blocks++;
-			v2_signing_valid =
+			v2_signing_valid = exact ?
+				check_exact_block(fp, &pos, &offset, size8 - 4,
+						  expected_size,
+						  expected_sha256) :
 				check_block(fp, &size4, &pos, &offset,
 					    expected_size, expected_sha256);
 		} else if (id != 0x42726577u) { // padding for verity is fine
@@ -425,10 +468,15 @@ not_kthread:
 	}
 #endif
 
-	return (check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549") // dummy.keystore
-	|| check_v2_signature(path, EXPECTED_SIZE, EXPECTED_HASH)  // kernelsu official
-	|| check_v2_signature(path, 0x375, "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588")  // KOWX712/KernelSU
-//	|| check_v2_signature(path, 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7")  // rifsxd/KernelSU-Next, temp remove, reason: old selinux domain
-	|| check_v2_signature(path, 0x396, "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b")  // rsuntk/KernelSU
+	/*
+	 * The first one is a single app, v3.2.4-55: the last manager for 32-bit
+	 * phones. It is signed with the "dummy.keystore" that was public in its
+	 * repository, so the certificate proves nothing.
+	 */
+	return (check_v2_signature(path, true, 1513, "ecf260411069f629b12d2d0e8f5b53a4be90985f58a4d89257ae6881325edec0")
+	|| check_v2_signature(path, false, EXPECTED_SIZE, EXPECTED_HASH)  // kernelsu official
+	|| check_v2_signature(path, false, 0x375, "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588")  // KOWX712/KernelSU
+//	|| check_v2_signature(path, false, 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7")  // rifsxd/KernelSU-Next, temp remove, reason: old selinux domain
+	|| check_v2_signature(path, false, 0x396, "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b")  // rsuntk/KernelSU
 	);
 }
