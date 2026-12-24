@@ -2207,7 +2207,9 @@ u32 mdss_dsi_cmd_receive(struct mdss_dsi_ctrl_pdata *ctrl, struct dsi_cmd_desc *
     struct dcs_cmd_req cmdreq;
 	char *buf;
 
-	buf = kmalloc(sizeof(rlen), GFP_KERNEL);
+	buf = kmalloc(rlen, GFP_KERNEL);
+	if (!buf)
+		return 0;
     memset(&cmdreq, 0, sizeof(cmdreq));
     cmdreq.cmds = cmd;
     cmdreq.cmds_cnt = 1;
@@ -2273,16 +2275,16 @@ static int samsung_nv_read(struct dsi_cmd_desc *desc, char *destBuffer,
 		read_count = mdss_dsi_cmd_receive(msd.ctrl_pdata, desc, read_size);
 
 		for (i = 0; i < read_count; i++, show_cnt++) {
-			show_buffer_pos += snprintf(show_buffer +
-						show_buffer_pos, 256, "%02x ",
+			show_buffer_pos += scnprintf(show_buffer +
+						show_buffer_pos, 256 - show_buffer_pos, "%02x ",
 						msd.ctrl_pdata->rx_buf.data[i]);
 			if (destBuffer != NULL && show_cnt < srcLength) {
 					destBuffer[show_cnt] =
 					msd.ctrl_pdata->rx_buf.data[i];
 			}
 		}
-		show_buffer_pos += snprintf(show_buffer +
-				show_buffer_pos, 256, ".");
+		show_buffer_pos += scnprintf(show_buffer +
+				show_buffer_pos, 256 - show_buffer_pos, ".");
 		read_pos += read_count;
 
 		if (read_pos-startoffset >= srcLength)
