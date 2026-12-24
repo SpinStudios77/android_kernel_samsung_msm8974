@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <net/sock.h>
 
+extern spinlock_t unix_gc_lock;
 extern void unix_inflight(struct user_struct *user, struct file *fp);
 extern void unix_notinflight(struct user_struct *user, struct file *fp);
 extern void unix_gc(void);

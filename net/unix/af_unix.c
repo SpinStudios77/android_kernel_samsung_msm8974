@@ -1554,6 +1554,25 @@ static int unix_attach_fds(struct scm_cookie *scm, struct sk_buff *skb)
 	return max_level;
 }
 
+/*
+ * unix_peek_fds - hand out the files of a message that stays in the queue
+ * @scm: where the files go
+ * @skb: the message
+ *
+ * The garbage collector looks for sockets that are only referenced by messages
+ * in flight, and decides that once, at its start. It must not decide between
+ * our new reference and the file getting a descriptor, or it takes a socket
+ * apart that is in use. Taking the lock once makes sure that a collection that
+ * runs now is over, and that the next one sees the reference.
+ */
+static void unix_peek_fds(struct scm_cookie *scm, struct sk_buff *skb)
+{
+	scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+
+	spin_lock(&unix_gc_lock);
+	spin_unlock(&unix_gc_lock);
+}
+
 static int unix_scm_to_skb(struct scm_cookie *scm, struct sk_buff *skb, bool send_fds)
 {
 	int err = 0;
@@ -2034,7 +2053,7 @@ static int unix_dgram_recvmsg(struct kiocb *iocb, struct socket *sock,
 		sk_peek_offset_fwd(sk, size);
 
 		if (UNIXCB(skb).fp)
-			siocb->scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+			unix_peek_fds(siocb->scm, skb);
 	}
 	err = (flags & MSG_TRUNC) ? skb->len - skip : size;
 
@@ -2235,7 +2254,7 @@ again:
 			/* It is questionable, see note in unix_dgram_recvmsg.
 			 */
 			if (UNIXCB(skb).fp)
-				siocb->scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+				unix_peek_fds(siocb->scm, skb);
 
 			sk_peek_offset_fwd(sk, chunk);
 
