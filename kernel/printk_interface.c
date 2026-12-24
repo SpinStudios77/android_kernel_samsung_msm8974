@@ -18,7 +18,12 @@
 #include "printk_interface.h"
 
 
-int printk_mode;
+/*
+ * On from the beginning. It used to be 0 until printk_mode_init() ran after more
+ * than a second, and everything before that was lost: the version, what the boot
+ * loader passed, and the reason if the kernel crashed that early.
+ */
+int printk_mode = 1;
 
 
 /* sysfs interface for printk mode */
@@ -61,7 +66,7 @@ static ssize_t printk_mode_store(struct kobject *kobj, struct kobj_attribute *at
 /* Initialize printk_mode sysfs folder */
 
 static struct kobj_attribute printk_mode_attribute =
-__ATTR(printk_mode, 0666, printk_mode_show, printk_mode_store);
+__ATTR(printk_mode, 0644, printk_mode_show, printk_mode_store);
 
 static struct attribute *printk_mode_attrs[] = {
 &printk_mode_attribute.attr,
