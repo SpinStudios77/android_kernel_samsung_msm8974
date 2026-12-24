@@ -16,6 +16,7 @@
 
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -1877,25 +1878,72 @@ static int debug_dump_voters(char *buf, int max, uint32_t cont)
 	return _debug_dump_voters(buf, max);
 }
 
-static char debug_buffer[EVENTS_PRINT_SIZE];
+/**
+ * struct debug_dump - the text for one reader
+ * @fill: writes the text into a buffer
+ * @size: length of the text
+ * @text: the text, made by the first read
+ */
+struct debug_dump {
+	int (*fill)(char *, int, uint32_t);
+	int size;
+	char text[EVENTS_PRINT_SIZE];
+};
 
+/**
+ * debug_read() - gives the text to the reader
+ * @file: the file
+ * @buf: buffer of the reader
+ * @count: its size
+ * @ppos: position in the text, at 0 the text is made anew
+ *
+ * Return: number of bytes, 0 at the end, or an error
+ */
 static ssize_t debug_read(struct file *file, char __user *buf,
 			  size_t count, loff_t *ppos)
 {
-	int r;
-	int bsize = 0;
-	int (*fill)(char *, int, uint32_t) = file->private_data;
-	if (!(*ppos)) {
-		bsize = fill(debug_buffer, EVENTS_PRINT_SIZE, 0);
+	struct debug_dump *d = file->private_data;
 
-		if (bsize < 0)
-			bsize = scnprintf(debug_buffer,
-				EVENTS_PRINT_SIZE, "Log not available\n");
+	if (!(*ppos)) {
+		d->size = d->fill(d->text, EVENTS_PRINT_SIZE, 0);
+		if (d->size < 0)
+			d->size = scnprintf(d->text, EVENTS_PRINT_SIZE,
+					"Log not available\n");
 	}
 	DBG("%s: count %d ppos %d\n", __func__, count, (unsigned int)*ppos);
-	r =  simple_read_from_buffer(buf, count, ppos, debug_buffer,
-				     bsize);
-	return r;
+	return simple_read_from_buffer(buf, count, ppos, d->text, d->size);
+}
+
+/**
+ * debug_dump_open() - gets the memory for the text, it's too much to have it
+ *	around all the time
+ * @inode: the file, i_private is the function that makes the text
+ * @file: the open file
+ *
+ * Return: 0 or an error
+ */
+static int debug_dump_open(struct inode *inode, struct file *file)
+{
+	struct debug_dump *d = vzalloc(sizeof(*d));
+
+	if (!d)
+		return -ENOMEM;
+	d->fill = inode->i_private;
+	file->private_data = d;
+	return 0;
+}
+
+/**
+ * debug_dump_release() - the reader is done
+ * @inode: the file
+ * @file: the open file
+ *
+ * Return: 0
+ */
+static int debug_dump_release(struct inode *inode, struct file *file)
+{
+	vfree(file->private_data);
+	return 0;
 }
 
 static ssize_t debug_read_cont(struct file *file, char __user *buf,
@@ -1933,7 +1981,8 @@ static int debug_open(struct inode *inode, struct file *file)
 
 static const struct file_operations debug_ops = {
 	.read = debug_read,
-	.open = debug_open,
+	.open = debug_dump_open,
+	.release = debug_dump_release,
 };
 
 static const struct file_operations debug_ops_cont = {
