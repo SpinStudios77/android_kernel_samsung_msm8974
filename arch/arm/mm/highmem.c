@@ -48,16 +48,16 @@ void *kmap_atomic(struct page *page)
 	if (!PageHighMem(page))
 		return page_address(page);
 
-#ifdef CONFIG_DEBUG_HIGHMEM
 	/*
-	 * There is no cache coherency issue when non VIVT, so force the
-	 * dedicated kmap usage for better debugging purposes in that case.
+	 * Only VIVT caches have to use a mapping that already exists. For the
+	 * others that only saves the setup of a new one, if there is one, and
+	 * the search costs more than that: it takes a global lock and another
+	 * one with interrupts off.
 	 */
-	if (!cache_is_vivt())
-		kmap = NULL;
-	else
-#endif
+	if (cache_is_vivt())
 		kmap = kmap_high_get(page);
+	else
+		kmap = NULL;
 	if (kmap)
 		return kmap;
 
