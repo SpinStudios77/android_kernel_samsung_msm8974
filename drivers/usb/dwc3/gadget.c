@@ -2877,7 +2877,10 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 	if (next == DWC3_LINK_STATE_U0) {
 		if (dwc->link_state == DWC3_LINK_STATE_U3) {
 			dbg_event(0xFF, "RESUME", 0);
+			/* same as for suspend and wakeup */
+			spin_unlock(&dwc->lock);
 			dwc->gadget_driver->resume(&dwc->gadget);
+			spin_lock(&dwc->lock);
 		}
 	} else if (next == DWC3_LINK_STATE_U3) {
 		dbg_event(0xFF, "SUSPEND", 0);
