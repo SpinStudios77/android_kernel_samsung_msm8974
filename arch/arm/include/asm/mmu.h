@@ -10,6 +10,9 @@ typedef struct {
 #endif
 	unsigned int kvm_seq;
 	unsigned long	sigpage;
+#ifdef CONFIG_ARM_VDSO
+	unsigned long	vdso;		/* code page of the vDSO, 0 = none */
+#endif
 } mm_context_t;
 
 #ifdef CONFIG_CPU_HAS_ASID

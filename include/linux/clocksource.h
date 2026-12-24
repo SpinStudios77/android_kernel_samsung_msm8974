@@ -339,6 +339,19 @@ static inline void update_vsyscall_tz(void)
 }
 #endif
 
+#ifdef CONFIG_ARM_VDSO
+extern void update_vsyscall_sleep(struct timespec *sleep);
+#else
+/**
+ * update_vsyscall_sleep() - tell the vDSO how long the phone has slept; nothing
+ * to do without one that wants to know
+ * @sleep: total time in suspend
+ */
+static inline void update_vsyscall_sleep(struct timespec *sleep)
+{
+}
+#endif
+
 extern void timekeeping_notify(struct clocksource *clock);
 
 extern cycle_t clocksource_mmio_readl_up(struct clocksource *);

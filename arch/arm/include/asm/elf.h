@@ -136,4 +136,13 @@ struct linux_binprm;
 int arch_setup_additional_pages(struct linux_binprm *, int);
 #endif
 
+#ifdef CONFIG_ARM_VDSO
+/* Tell a new program where its vDSO is */
+#define ARCH_DLINFO						\
+do {								\
+	NEW_AUX_ENT(AT_SYSINFO_EHDR,				\
+		    (elf_addr_t)current->mm->context.vdso);	\
+} while (0)
+#endif
+
 #endif

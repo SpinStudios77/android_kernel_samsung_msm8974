@@ -1671,6 +1671,20 @@ config ARM_ARCH_TIMER
 	help
 	  This option enables support for the ARM architected timer
 
+config ARM_VDSO
+	bool "Let programs read the time without a system call (vDSO)"
+	depends on AEABI && MMU && ARM_ARCH_TIMER && !THUMB2_KERNEL
+	depends on !USE_USER_ACCESSIBLE_TIMERS
+	select GENERIC_TIME_VSYSCALL
+	default y
+	help
+	  Maps a small library into every program that works out the time from
+	  the counter of the processor and from data that the kernel keeps up
+	  to date. clock_gettime() is by far the most frequent system call of
+	  Android apps, and this makes it twice as fast.
+
+	  The C library has to know about it (Android's does since 5.0).
+
 config ARM_ARCH_TIMER_VCT_ACCESS
 	bool "Support for ARM architected timer virtual counter access in userspace"
 	default n

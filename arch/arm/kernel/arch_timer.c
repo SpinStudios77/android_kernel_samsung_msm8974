@@ -27,6 +27,8 @@
 #include <linux/slab.h>
 #include <linux/sched_clock.h>
 
+#include <asm/ptrace.h>
+#include <asm/traps.h>
 #include <asm/cputype.h>
 #include <asm/delay.h>
 #include <asm/localtimer.h>
@@ -363,6 +365,68 @@ static struct clocksource clocksource_counter = {
 	.mask	= CLOCKSOURCE_MASK(56),
 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS | CLOCK_SOURCE_SUSPEND_NONSTOP,
 };
+
+/**
+ * arch_timer_open_to_programs() - can programs read this clock themselves?
+ * @cs: a clock of the kernel
+ *
+ * Return: true if it is the counter that the vDSO knows how to read
+ */
+bool arch_timer_open_to_programs(struct clocksource *cs)
+{
+	return cs == &clocksource_counter &&
+		get_cntpct_func == counter_get_cntpct_cp15;
+}
+
+#ifdef CONFIG_ARM_VDSO
+/**
+ * arch_timer_counter_trap() - a program read the counter on a processor that
+ * doesn't allow it
+ * @regs:  registers of the program
+ * @instr: the instruction
+ *
+ * Every processor allows it from its start on and after each sleep. If one ever
+ * doesn't, programs must not die from asking for the time: allow it again.
+ *
+ * Return: 0 to run the instruction again, 1 if this was not the reason
+ */
+static int arch_timer_counter_trap(struct pt_regs *regs, unsigned int instr)
+{
+	int ret = 1;
+
+	preempt_disable();
+	if (!(arch_timer_get_cntkctl() & ARCH_TIMER_USR_PCT_ACCESS_EN)) {
+		pr_warn_ratelimited("arch_timer: CPU%d had lost the access of programs to the counter\n",
+				    smp_processor_id());
+		arch_counter_set_user_access();
+		isb();
+		ret = 0;
+	}
+	preempt_enable();
+	return ret;
+}
+
+/* mrrc p15, 0, <any>, <any>, c14 in ARM code of a program */
+static struct undef_hook arch_timer_counter_hook = {
+	.instr_mask	= 0x0ff00fff,
+	.instr_val	= 0x0c500f0e,
+	.cpsr_mask	= MODE_MASK | PSR_T_BIT,
+	.cpsr_val	= USR_MODE,
+	.fn		= arch_timer_counter_trap,
+};
+
+/**
+ * arch_timer_counter_trap_init() - get ready for arch_timer_counter_trap()
+ *
+ * Return: 0
+ */
+static int __init arch_timer_counter_trap_init(void)
+{
+	register_undef_hook(&arch_timer_counter_hook);
+	return 0;
+}
+core_initcall(arch_timer_counter_trap_init);
+#endif
 
 static inline u64 arch_counter_get_cntvct_cp15(void)
 {

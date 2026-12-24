@@ -21,6 +21,7 @@ struct arch_timer {
 int arch_timer_register(struct arch_timer *);
 int arch_timer_of_register(void);
 cycle_t arch_counter_get_cntpct(void);
+bool arch_timer_open_to_programs(struct clocksource *cs);
 
 static inline u32 arch_timer_get_cntkctl(void)
 {
@@ -38,7 +39,10 @@ static inline void arch_counter_set_user_access(void)
 {
 	u32 cntkctl = arch_timer_get_cntkctl();
 
-	/* Disable user access to the timers and the physical counter */
+	/*
+	 * Disable user access to the timers and the physical counter, unless
+	 * the vDSO reads it
+	 */
 	/* Also disable virtual event stream */
 	cntkctl &= ~(ARCH_TIMER_USR_PT_ACCESS_EN
 			| ARCH_TIMER_USR_VT_ACCESS_EN
@@ -50,6 +54,9 @@ static inline void arch_counter_set_user_access(void)
 		cntkctl |= ARCH_TIMER_USR_VCT_ACCESS_EN;
 	else
 		cntkctl &= ~ARCH_TIMER_USR_VCT_ACCESS_EN;
+
+	if (IS_ENABLED(CONFIG_ARM_VDSO))
+		cntkctl |= ARCH_TIMER_USR_PCT_ACCESS_EN;
 
 	arch_timer_set_cntkctl(cntkctl);
 }

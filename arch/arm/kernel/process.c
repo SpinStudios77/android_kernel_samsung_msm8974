@@ -39,6 +39,7 @@
 #include <asm/thread_notify.h>
 #include <asm/stacktrace.h>
 #include <asm/mach/time.h>
+#include <asm/vdso.h>
 #include <asm/tls.h>
 
 #ifdef CONFIG_CC_STACKPROTECTOR
@@ -732,6 +733,14 @@ const char *arch_vma_name(struct vm_area_struct *vma)
 		return "[vectors]";
 	else if (vma->vm_mm && vma->vm_start == vma->vm_mm->context.sigpage)
 		return "[sigpage]";
+#ifdef CONFIG_ARM_VDSO
+	else if (vma->vm_mm && vma->vm_mm->context.vdso &&
+		 vma->vm_start == vma->vm_mm->context.vdso)
+		return "[vdso]";
+	else if (vma->vm_mm && vma->vm_mm->context.vdso &&
+		 vma->vm_start == vma->vm_mm->context.vdso - PAGE_SIZE)
+		return "[vvar]";
+#endif
 	else if (vma == get_user_timers_vma(NULL))
 		return "[timers]";
 	else
@@ -753,7 +762,8 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 		return -ENOMEM;
 
 	down_write(&mm->mmap_sem);
-	addr = get_unmapped_area(NULL, 0, PAGE_SIZE, 0, 0);
+	addr = get_unmapped_area(NULL, 0, PAGE_SIZE * (1 + arm_vdso_pages()),
+				 0, 0);
 	if (IS_ERR_VALUE(addr)) {
 		ret = addr;
 		goto up_fail;
@@ -763,8 +773,10 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
 		&signal_page);
 
-	if (ret == 0)
+	if (ret == 0) {
 		mm->context.sigpage = addr;
+		arm_install_vdso(mm, addr + PAGE_SIZE);
+	}
 
  up_fail:
 	up_write(&mm->mmap_sem);
