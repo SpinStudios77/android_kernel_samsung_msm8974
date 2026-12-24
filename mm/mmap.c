@@ -1933,6 +1933,9 @@ int expand_downwards(struct vm_area_struct *vma,
 	int error;
 
 	address &= PAGE_MASK;
+	/* also for root: the memory can belong to another process */
+	if (address < mmap_min_addr)
+		return -EPERM;
 	error = security_file_mmap(NULL, 0, 0, 0, address, 1);
 	if (error)
 		return error;
