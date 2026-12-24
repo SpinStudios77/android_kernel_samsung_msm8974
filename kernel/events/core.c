@@ -3302,7 +3302,7 @@ static int perf_event_read_group(struct perf_event *event,
 	u64 count, enabled, running;
 	u64 values[5];
 
-	lockdep_assert_held(&ctx->mutex);
+	lockdep_assert_held(&event->ctx->mutex);
 
 	count = perf_event_read_value(leader, &enabled, &running);
 
@@ -3458,7 +3458,7 @@ static void perf_event_for_each(struct perf_event *event,
 {
 	struct perf_event *sibling;
 
-	lockdep_assert_held(&ctx->mutex);
+	lockdep_assert_held(&event->ctx->mutex);
 
 	event = event->group_leader;
 
