@@ -1316,24 +1316,30 @@ static int __perf_remove_from_context(void *info)
 }
 
 #ifdef CONFIG_SMP
-static void perf_retry_remove(struct perf_event *event)
+/**
+ * perf_retry_remove() - Remove an event whose CPU is offline
+ * @re: the event and how to remove it, for __perf_remove_from_context()
+ *
+ * The events stay in the list of their CPU while it is offline, and only the
+ * CPU itself can take them out. So bring it online to gracefully exit a perf
+ * context. A hotplug governor may switch it off again before the call gets
+ * there, so try more than once: the caller frees the event afterwards.
+ */
+static void __ref perf_retry_remove(struct remove_event *re)
 {
-	int up_ret;
-	/*
-	 * CPU was offline. Bring it online so we can
-	 * gracefully exit a perf context.
-	 */
-	up_ret = cpu_up(event->cpu);
-	if (!up_ret)
-		/* Try the remove call once again. */
-		cpu_function_call(event->cpu, __perf_remove_from_context,
-				  event);
-	else
-		pr_err("Failed to bring up CPU: %d, ret: %d\n",
-		       event->cpu, up_ret);
+	int cpu = re->event->cpu;
+	int up_ret, tries;
+
+	for (tries = 0; tries < 10; tries++) {
+		up_ret = cpu_up(cpu);
+		if (cpu_function_call(cpu, __perf_remove_from_context,
+				      re) != -ENXIO)
+			return;
+	}
+	pr_err("Failed to bring up CPU: %d, ret: %d\n", cpu, up_ret);
 }
 #else
-static void perf_retry_remove(struct perf_event *event)
+static void perf_retry_remove(struct remove_event *re)
 {
 }
 #endif
@@ -1369,7 +1375,7 @@ static void __ref perf_remove_from_context(struct perf_event *event, bool detach
 		 */
 		ret = cpu_function_call(event->cpu, __perf_remove_from_context, &re);
 		if (ret == -ENXIO)
-			perf_retry_remove(event);
+			perf_retry_remove(&re);
 		return;
 	}
 
