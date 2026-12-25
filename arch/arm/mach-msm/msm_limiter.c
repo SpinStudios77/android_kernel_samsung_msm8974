@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/sched.h>
 #include <linux/state_notifier.h>
 #include <soc/qcom/limiter.h>
 
@@ -29,9 +30,11 @@
 /*
  * Define SOC freq limits below.
  * NOTE: We do not set min freq on resume because it will
- * conflict CPU boost driver on resume. Changing resume_max_freq
- * will reflect new max freq. Changing suspend_min_freq will reflect
- * new min freq. All frequency changes do require freq_control enabled.
+ * conflict CPU boost driver on resume, unless the user has
+ * written one to scaling_min_freq. Changing resume_max_freq
+ * or scaling_max_freq will reflect new max freq. Changing
+ * suspend_min_freq will reflect new min freq. All frequency
+ * changes do require freq_control enabled.
  * Changing scaling_governor will reflect new governor.
  * Passing single value to above parameters will apply that value to
  * all the CPUs present. Otherwise, you can pass value in token:value
@@ -53,10 +56,16 @@ static unsigned int freq_control = FREQ_CONTROL;
 static unsigned int debug_mask = DEBUG_MODE;
 unsigned int mpd_enabled = MPD_ENABLED;
 
+/*
+ * Limits of a CPU in kHz. The one for the screen being on can also come from
+ * scaling_max_freq, see msm_limiter_user_max(). resume_min_freq is what user
+ * space has written to scaling_min_freq, or 0 if it hasn't.
+ */
 struct cpu_limit {
 	unsigned int suspend_max_freq;
 	unsigned int resume_max_freq;
 	unsigned int suspend_min_freq;
+	unsigned int resume_min_freq;
 	struct mutex msm_limiter_mutex;
 };
 
@@ -68,14 +77,102 @@ do { 				\
 		pr_info(msg);	\
 } while (0)
 
-static void update_cpu_max_freq(unsigned int cpu)
+/**
+ * limiter_max() - Maximum of a CPU for the current state of the screen
+ * @cpu: The CPU
+ *
+ * The limit for the screen being off is only there to save power, so it must
+ * not be higher than the one the user has chosen for the time before.
+ *
+ * Return: the maximum in kHz, 0 if there is none
+ */
+static unsigned int limiter_max(unsigned int cpu)
 {
-	uint32_t max_freq;
+	struct cpu_limit *l = &per_cpu(limit, cpu);
 
 	if (state_suspended)
-		max_freq = per_cpu(limit, cpu).suspend_max_freq;
-	else
-		max_freq = per_cpu(limit, cpu).resume_max_freq;
+		return min_not_zero(l->suspend_max_freq, l->resume_max_freq);
+
+	return l->resume_max_freq;
+}
+
+/**
+ * from_thermal_engine() - Does the temperature service write this?
+ *
+ * Return: true if the current process is thermal-engine
+ */
+static bool from_thermal_engine(void)
+{
+	return !strcmp(current->group_leader->comm, "thermal-engine");
+}
+
+/**
+ * msm_limiter_user_max() - Take over a maximum written to scaling_max_freq
+ * @policy: Policy of the CPU whose file was written
+ * @freq: The maximum in kHz
+ *
+ * This is where kernel managers set the maximum. Remember it, or it would be
+ * gone when the screen goes off the next time. All CPUs follow the policy of
+ * CPU 0, so take its maximum for all of them, also for those that are offline.
+ *
+ * The temperature service writes to the same file. Its limits are not the wish
+ * of the user, and when it lifts them, it writes the maximum of the hardware:
+ * don't let it go beyond what the user has chosen.
+ *
+ * Return: the maximum to use right now
+ */
+unsigned int msm_limiter_user_max(struct cpufreq_policy *policy,
+			unsigned int freq)
+{
+	unsigned int cpu;
+
+	if (!freq_control)
+		return freq;
+
+	freq = clamp(freq, policy->cpuinfo.min_freq, policy->cpuinfo.max_freq);
+
+	if (!from_thermal_engine()) {
+		for_each_possible_cpu(cpu)
+			if (!policy->cpu || cpu == policy->cpu)
+				per_cpu(limit, cpu).resume_max_freq = freq;
+	}
+
+	return min_not_zero(freq, limiter_max(policy->cpu));
+}
+
+/**
+ * msm_limiter_user_min() - Take over a minimum written to scaling_min_freq
+ * @policy: Policy of the CPU whose file was written
+ * @freq: The minimum in kHz
+ *
+ * Like msm_limiter_user_max(). While the screen is off, suspend_min_freq is the
+ * minimum, and the one of the user comes back with the screen.
+ *
+ * Return: the minimum to use right now
+ */
+unsigned int msm_limiter_user_min(struct cpufreq_policy *policy,
+			unsigned int freq)
+{
+	unsigned int cpu;
+
+	if (!freq_control || from_thermal_engine())
+		return freq;
+
+	freq = clamp(freq, policy->cpuinfo.min_freq, policy->cpuinfo.max_freq);
+
+	for_each_possible_cpu(cpu)
+		if (!policy->cpu || cpu == policy->cpu)
+			per_cpu(limit, cpu).resume_min_freq = freq;
+
+	if (state_suspended && per_cpu(limit, policy->cpu).suspend_min_freq)
+		return per_cpu(limit, policy->cpu).suspend_min_freq;
+
+	return freq;
+}
+
+static void update_cpu_max_freq(unsigned int cpu)
+{
+	uint32_t max_freq = limiter_max(cpu);
 
 	if (!max_freq)
 		return;
@@ -90,6 +187,9 @@ static void update_cpu_max_freq(unsigned int cpu)
 static void update_cpu_min_freq(unsigned int cpu)
 {
 	uint32_t min_freq = per_cpu(limit, cpu).suspend_min_freq;
+
+	if (!state_suspended && per_cpu(limit, cpu).resume_min_freq)
+		min_freq = per_cpu(limit, cpu).resume_min_freq;
 
 	if (!min_freq)
 		return;
@@ -111,7 +211,7 @@ static void msm_limiter_run(void)
 	for_each_possible_cpu(cpu) {
 		update_cpu_max_freq(cpu);
 
-		if (state_suspended)
+		if (state_suspended || per_cpu(limit, cpu).resume_min_freq)
 			update_cpu_min_freq(cpu);
 	}
 }

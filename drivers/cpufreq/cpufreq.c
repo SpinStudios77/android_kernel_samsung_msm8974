@@ -483,6 +483,18 @@ static bool cpufreq_update_allowed(int mpd)
 	return true;
 }
 
+/*
+ * The limiter sets the limits of its own each time the screen goes on or off.
+ * Tell it what user space wants, and let it say what may be used right now.
+ */
+#ifdef CONFIG_MSM_LIMITER
+#define limit_user_min(policy, freq)	msm_limiter_user_min(policy, freq)
+#define limit_user_max(policy, freq)	msm_limiter_user_max(policy, freq)
+#else
+#define limit_user_min(policy, freq)	(freq)
+#define limit_user_max(policy, freq)	(freq)
+#endif
+
 /**
  * cpufreq_per_cpu_attr_write() / store_##file_name() - sysfs write access
  */
@@ -508,6 +520,8 @@ static ssize_t store_##file_name					\
 	if (ret != 1)							\
 		return -EINVAL;						\
 									\
+	new_policy.object = limit_user_##object(policy,			\
+						new_policy.object);	\
 									\
 	ret = cpufreq_driver->verify(&new_policy);			\
 	if (ret)							\
