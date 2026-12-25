@@ -575,6 +575,8 @@ static struct socket *sock_alloc(void)
 
 	kmemcheck_annotate_bitfield(sock, type);
 	inode->i_ino = get_next_ino();
+	/* closing a socket may close others inside, see __sock_release() */
+	lockdep_set_novalidate_class(&inode->i_mutex);
 	inode->i_mode = S_IFSOCK | S_IRWXUGO;
 	inode->i_uid = current_fsuid();
 	inode->i_gid = current_fsgid();
