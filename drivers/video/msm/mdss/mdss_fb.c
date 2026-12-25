@@ -287,6 +287,26 @@ static struct led_classdev backlight_led = {
 	.brightness_set = mdss_fb_set_bl_brightness,
 };
 
+/**
+ * mdss_fb_take_over_brightness() - Remember a brightness the panel driver has set
+ * @mfd: Frame buffer of the panel
+ * @level: The brightness, 0 to 255
+ *
+ * Android sets the brightness through a file of the panel driver, past the LED
+ * "lcd-backlight". That one still had 255 from the start. As soon as anybody
+ * wrote to one of its files, max_brightness included, the panel got full
+ * brightness, and again each time the screen came on. So let it follow.
+ */
+void mdss_fb_take_over_brightness(struct msm_fb_data_type *mfd, u32 level)
+{
+	mutex_lock(&mfd->bl_lock);
+	mfd->unset_bl_level = 0;
+	mfd->bl_level = level;
+	mfd->bl_level_scaled = level;
+	backlight_led.brightness = level;
+	mutex_unlock(&mfd->bl_lock);
+}
+
 #ifdef CONFIG_FB_MSM_CAMERA_CSC
 static ssize_t csc_read_cfg(struct device *dev,
                struct device_attribute *attr, char *buf)

@@ -1869,10 +1869,13 @@ static ssize_t mipi_samsung_backlight_show(struct device *dev,
 static ssize_t mipi_samsung_backlight_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t size)
 {
-	int bl_level = atoi(buf);
+	/* it is the index of a table with 256 entries */
+	int bl_level = clamp(atoi(buf), 0, 255);
 
 	pr_debug("%s : level (%d)\n",__func__,bl_level);
 
+	if (msd.mfd)
+		mdss_fb_take_over_brightness(msd.mfd, bl_level);
 	msd.dstat.bright_level = bl_level;
 	mipi_samsung_disp_send_cmd(PANEL_BRIGHT_CTRL, true);
 
