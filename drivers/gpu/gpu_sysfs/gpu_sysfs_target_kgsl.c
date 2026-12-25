@@ -140,7 +140,7 @@ ssize_t gpu_freq_write(struct device *dev, struct device_attribute *attr, const 
 	if (open_file_and_write_buffer(GPU_GOVERNOR, "performance", strlen("performance")) == 0)
 	{
 		pr_info("SRUK ----------- %s -- %d", __FUNCTION__, __LINE__);
-		return 0;
+		return -EIO;
 	}
 /*
 	pr_info("SRUK ----------- %s -- %d", __FUNCTION__, __LINE__);
@@ -195,7 +195,7 @@ ssize_t gpu_governor_write(struct device *dev, struct device_attribute *attr, co
 	if (open_file_and_write_buffer(GPU_GOVERNOR, buf, strlen(buf)) == 0)
 	{
 		pr_info("SRUK ----------- %s -- %d", __FUNCTION__, __LINE__);
-		return 0;
+		return -EIO;
 	}
 
 	pr_info("SRUK ----------- %s -- %d", __FUNCTION__, __LINE__);

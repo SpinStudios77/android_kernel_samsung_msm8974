@@ -801,6 +801,7 @@ static ssize_t store_governor(struct device *dev, struct device_attribute *attr,
 		ret = PTR_ERR(governor);
 		goto out;
 	}
+	ret = 0;
 	if (df->governor == governor)
 		goto out;
 

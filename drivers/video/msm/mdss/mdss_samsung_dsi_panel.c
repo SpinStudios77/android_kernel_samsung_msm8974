@@ -841,7 +841,7 @@ static ssize_t mipi_samsung_disp_set_power(struct device *dev,
 		return -EINVAL;
 
 	if (power == mfd->panel_power_on)
-		return 0;
+		return size;
 
 	if (power) {
 		mfd->fbi->fbops->fb_blank(FB_BLANK_UNBLANK, mfd->fbi);

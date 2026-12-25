@@ -2087,7 +2087,7 @@ static ssize_t dynamic_fps_sysfs_wta_dfps(struct device *dev,
 	}
 
 	if (!mdp5_data->ctl || !mdp5_data->ctl->power_on)
-		return 0;
+		return -ENODEV;
 
 	pdata = dev_get_platdata(&mfd->pdev->dev);
 	if (!pdata) {
