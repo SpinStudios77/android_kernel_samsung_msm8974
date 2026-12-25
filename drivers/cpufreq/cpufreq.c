@@ -1962,6 +1962,8 @@ static int __cpufreq_set_policy(struct cpufreq_policy *data,
 	}
 
 error_out:
+	if (cpu0_policy)
+		cpufreq_cpu_put(cpu0_policy);
 	return ret;
 }
 
