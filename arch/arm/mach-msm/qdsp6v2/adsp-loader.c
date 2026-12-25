@@ -21,6 +21,7 @@
 #include <mach/qdsp6v2/apr.h>
 #include <linux/of_device.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #define Q6_PIL_GET_DELAY_MS 100
 #define BOOT_CMD 1
@@ -106,6 +107,20 @@ fail:
 }
 
 
+/**
+ * adsp_load_work_fn() - load the firmware of the ADSP
+ * @work: unused
+ *
+ * That takes a second, in which init, which asks for it, can do other things.
+ * Sound drivers wait for the state of the ADSP, not for init.
+ */
+static void adsp_load_work_fn(struct work_struct *work)
+{
+	adsp_loader_do(adsp_private);
+}
+
+static DECLARE_WORK(adsp_load_work, adsp_load_work_fn);
+
 static ssize_t adsp_boot_store(struct kobject *kobj,
 	struct kobj_attribute *attr,
 	const char *buf,
@@ -116,7 +131,7 @@ static ssize_t adsp_boot_store(struct kobject *kobj,
 
 	if (boot == BOOT_CMD) {
 		pr_debug("%s:going to call adsp_loader_do", __func__);
-		adsp_loader_do(adsp_private);
+		schedule_work(&adsp_load_work);
 	}
 	return count;
 }
@@ -188,6 +203,7 @@ static int adsp_loader_remove(struct platform_device *pdev)
 	if (!priv)
 		return 0;
 
+	cancel_work_sync(&adsp_load_work);
 	if (priv->pil_h) {
 		subsystem_put(priv->pil_h);
 		priv->pil_h = NULL;
