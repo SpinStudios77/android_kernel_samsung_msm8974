@@ -18,6 +18,7 @@
 enum gfx3d_step {
 	GFX3D_LOW,		/* made for 200 MHz, about 815 mV */
 	GFX3D_NOMINAL,		/* made for 320 MHz, about 925 mV */
+	GFX3D_TURBO,		/* for no speed of its own, about 960 mV */
 	GFX3D_HIGH,		/* made for 550 MHz, about 1020 mV */
 	GFX3D_STEPS
 };

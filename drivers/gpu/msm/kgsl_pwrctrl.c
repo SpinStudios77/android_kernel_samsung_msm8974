@@ -137,6 +137,7 @@ static inline int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, int level)
 static const u64 ocmem_limit[GFX3D_STEPS] = {
 	[GFX3D_LOW]	= 3000000000ULL,
 	[GFX3D_NOMINAL]	= 5120000000ULL,
+	[GFX3D_TURBO]	= 5120000000ULL,
 	[GFX3D_HIGH]	= ~0ULL,
 };
 
@@ -1199,7 +1200,7 @@ static ssize_t gpu_voltage_table_show(struct device *dev,
  * @dev: the GPU
  * @attr: this file
  * @buf: pairs of a speed in MHz and a voltage in mV, or "factory". There are
- *	only three voltages; others are rounded up.
+ *	only a few voltages; others are rounded up.
  * @count: length of the text
  *
  * Return: @count, or an error if a speed or a voltage isn't possible. Then
@@ -1257,6 +1258,31 @@ change:
 		return ret;
 	device->pwrctrl.voltage_fallback = false;
 	return count;
+}
+
+/**
+ * gpu_voltages_show() - list the voltages this chip has for the GPU
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: the voltages in mV, the lowest one first
+ *
+ * Return: length of the text, or -ENODEV if this chip has no table
+ */
+static ssize_t gpu_voltages_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct gfx3d_info info;
+	ssize_t n = 0;
+	int step, ret;
+
+	ret = gfx3d_get_info(0, &info);
+	if (ret)
+		return ret;
+	for (step = 0; step < GFX3D_STEPS; step++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%d%c",
+			gfx3d_step_mv(step),
+			step == GFX3D_STEPS - 1 ? '\n' : ' ');
+	return n;
 }
 
 /**
@@ -1420,6 +1446,9 @@ DEVICE_ATTR(bus_split, 0644,
 static DEVICE_ATTR(gpu_voltage_table, 0644,
 	gpu_voltage_table_show,
 	gpu_voltage_table_store);
+static DEVICE_ATTR(gpu_voltages, 0444,
+	gpu_voltages_show,
+	NULL);
 static DEVICE_ATTR(gpu_level_speeds, 0644,
 	gpu_level_speeds_show,
 	gpu_level_speeds_store);
@@ -1449,6 +1478,7 @@ static const struct device_attribute *pwrctrl_attr_list[] = {
 	&dev_attr_force_rail_on,
 	&dev_attr_bus_split,
 	&dev_attr_gpu_voltage_table,
+	&dev_attr_gpu_voltages,
 	&dev_attr_gpu_level_speeds,
 	&dev_attr_gpu_voltage_fallback,
 	NULL

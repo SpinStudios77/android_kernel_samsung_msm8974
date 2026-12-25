@@ -841,11 +841,22 @@ static struct pll_clk mmpll3_clk_src = {
  * three settings: 200, 320 and 550 MHz, each with a voltage of its own. They fit
  * the worst chips; most can do a lot more with the same voltage.
  *
- * This processor can't change the voltage, but it is allowed to use the clock
- * selector. So the RPM gets asked for the setting that has the wanted voltage,
- * and then the selector is switched to another source or divider. The RPM
- * doesn't get to know that. Its own value has to be back before it gets the next
- * request, or it believes that there is nothing to do.
+ * This processor can't write to the power chip, but it is allowed to use the
+ * clock selector. So the RPM gets asked for the setting that has the wanted
+ * voltage, and then the selector is switched to another source or divider. The
+ * RPM doesn't get to know that. Its own value has to be back before it gets the
+ * next request, or it believes that there is nothing to do.
+ *
+ * The RPM also takes votes for the voltage itself, and rounds them up to one of
+ * the four that it has. The fourth one, 960 mV, belongs to none of its speeds.
+ *
+ * With the two lowest voltages the converter works in a mode that saves power
+ * when little is needed, but it is slow when much is needed all of a sudden, as
+ * at the beginning of each picture. For the RPM's own speeds that is good
+ * enough. With faster ones the GPU stopped now and then: 400 MHz at 815 mV
+ * passed hours of constant load, but not minutes with the camera. So the
+ * converter has to stay in its steady mode as long as there is a speed with less
+ * voltage than the factory gives it.
  *
  * gfx3d_speeds[] contains all speeds for which there is a source, and the
  * voltage for each. In the beginning that is the factory's one: the lowest that
@@ -882,18 +893,31 @@ static struct gfx3d_speed gfx3d_speeds[] = {
 	{ 200000000, 0x0505, &gpll0_clk_src.c },	/*  600 / 3   */
 };
 
-/* The RPM's three settings: what to ask for, and what it writes to CFG_RCGR */
+/*
+ * What to ask the RPM for: a speed, then what it writes to CFG_RCGR for it, and
+ * a voltage in uV if the speed doesn't bring it along
+ */
 static const struct {
 	unsigned long rate;
 	u32 cfg;
+	u32 vote;
 } gfx3d_rpm[GFX3D_STEPS] = {
 	[GFX3D_LOW]	= { 200000000, 0x0505 },
 	[GFX3D_NOMINAL]	= { 320000000, 0x0104 },
+	[GFX3D_TURBO]	= { 320000000, 0x0104, 960000 },
 	[GFX3D_HIGH]	= { 550000000, 0x0303 },
 };
 
 /* The voltages in mV: typical ones until gfx3d_measure() has seen the real ones */
-static int gfx3d_mv[GFX3D_STEPS] = { 815, 925, 1020 };
+static int gfx3d_mv[GFX3D_STEPS] = { 815, 925, 960, 1020 };
+
+/* The RPM's names for S4 of the PM8841 and for what it can do with it */
+#define GFX3D_RPM_SMPB			0x62706d73	/* smpb */
+#define GFX3D_RPM_S4			4
+#define GFX3D_RPM_KEY_UV		0x00007675	/* uv: voltage */
+#define GFX3D_RPM_KEY_SSMD		0x646d7373	/* ssmd: mode */
+#define GFX3D_RPM_MODE_AUTO		0
+#define GFX3D_RPM_MODE_PWM		2
 
 static struct clk_ops clk_ops_gfx3d;
 /* The speed that isn't the RPM's, if the GPU runs with one, and its own value */
@@ -932,6 +956,70 @@ static int gfx3d_factory_step(unsigned long rate)
 		if (gfx3d_rpm[step].rate >= rate)
 			break;
 	return step;
+}
+
+/**
+ * gfx3d_vote() - ask the RPM for something about the GPU's converter
+ * @key: what, GFX3D_RPM_KEY_...
+ * @value: how much
+ * @now: what was asked for the last time, gets updated
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_vote(u32 key, u32 value, u32 *now)
+{
+	struct msm_rpm_kvp kvp = {
+		.key = key,
+		.data = (void *)&value,
+		.length = sizeof(value),
+	};
+	int rc;
+
+	if (*now == value)
+		return 0;
+	rc = msm_rpm_send_message(MSM_RPM_CTX_ACTIVE_SET, GFX3D_RPM_SMPB,
+			GFX3D_RPM_S4, &kvp, 1);
+	if (rc)
+		pr_err_ratelimited("gfx3d: the RPM refused %x = %u: %d\n",
+				key, value, rc);
+	else
+		*now = value;
+	return rc;
+}
+
+/**
+ * gfx3d_vote_voltage() - ask for the voltage that a speed needs
+ * @s: the speed, NULL if it isn't in the table
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_vote_voltage(const struct gfx3d_speed *s)
+{
+	static u32 now;
+
+	return gfx3d_vote(GFX3D_RPM_KEY_UV, s ? gfx3d_rpm[s->step].vote : 0,
+			&now);
+}
+
+/**
+ * gfx3d_vote_mode() - choose the mode of the converter
+ *
+ * The steady one needs a bit more power, so only for those who have changed the
+ * table.
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_vote_mode(void)
+{
+	static u32 now = GFX3D_RPM_MODE_AUTO;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(gfx3d_speeds); i++)
+		if (gfx3d_speeds[i].step <
+				gfx3d_factory_step(gfx3d_speeds[i].rate))
+			return gfx3d_vote(GFX3D_RPM_KEY_SSMD,
+					GFX3D_RPM_MODE_PWM, &now);
+	return gfx3d_vote(GFX3D_RPM_KEY_SSMD, GFX3D_RPM_MODE_AUTO, &now);
 }
 
 /**
@@ -1066,7 +1154,8 @@ static int gfx3d_clk_prepare(struct clk *c)
 		c->rate = gfx3d_rpm[s->step].rate;
 	rc = clk_ops_rpm.prepare(c);
 	c->rate = rate;
-	if (!rc && s)
+	/* Without the voltage it stays at the speed that the RPM has set. */
+	if (!rc && s && !gfx3d_vote_voltage(s))
 		gfx3d_enter(s);
 	return rc;
 }
@@ -1079,6 +1168,7 @@ static void gfx3d_clk_unprepare(struct clk *c)
 {
 	gfx3d_leave();
 	clk_ops_rpm.unprepare(c);
+	gfx3d_vote_voltage(NULL);
 }
 
 /**
@@ -1095,7 +1185,7 @@ static int gfx3d_clk_set_rate(struct clk *c, unsigned long rate)
 
 	gfx3d_leave();
 	rc = clk_ops_rpm.set_rate(c, s ? gfx3d_rpm[s->step].rate : rate);
-	if (!rc && s && c->prepare_count)
+	if (!rc && c->prepare_count && !gfx3d_vote_voltage(s) && s)
 		gfx3d_enter(s);
 	return rc;
 }
@@ -1160,10 +1250,15 @@ int gfx3d_set_step(unsigned long rate, int step)
 			(!s->src && step != GFX3D_HIGH))
 		return -EINVAL;
 	mutex_lock(&c->prepare_lock);
-	if (s->step != step && c->prepare_count && c->rate == rate)
+	if (s->step != step && c->prepare_count && c->rate == rate) {
 		rc = -EBUSY;
-	else
+	} else {
 		s->step = step;
+		rc = gfx3d_vote_mode();
+		/* No steady mode, no lower voltage */
+		if (rc)
+			s->step = gfx3d_factory_step(rate);
+	}
 	mutex_unlock(&c->prepare_lock);
 	return rc;
 }
