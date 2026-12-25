@@ -359,7 +359,13 @@ static void dimmer_pipe(unsigned short tmpval)
 	}
 }
 
-/* MODULE PARAMS */
+/*
+ * MODULE PARAMS
+ *
+ * The setters return 0 or an error. Everything else reaches the writer as the
+ * number of characters that were written, and "echo" of a shell crashes if that
+ * is more than it wrote.
+ */
 static int param_enabled_set(const char *buf, const struct kernel_param *kp)
 {
 	unsigned int tmp = 0;
@@ -367,10 +373,12 @@ static int param_enabled_set(const char *buf, const struct kernel_param *kp)
 	if (kstrtouint(buf, 10, &tmp) != 0)
 		return -EINVAL;
 
-	if (tmp < 3)
-		set_enabled(tmp);
+	if (tmp >= 3)
+		return -EINVAL;
 
-	return tmp;
+	set_enabled(tmp);
+
+	return 0;
 }
 
 static int param_rgb_set(const char *buf, const struct kernel_param *kp)
@@ -392,7 +400,7 @@ static int param_rgb_set(const char *buf, const struct kernel_param *kp)
 		pulse(0);
 	}
 
-	return tmp;
+	return 0;
 }
 
 static int param_transition_minutes_set(const char *buf, const struct kernel_param *kp)
@@ -412,7 +420,7 @@ static int param_transition_minutes_set(const char *buf, const struct kernel_par
 	if (dimmer_auto || enabled == 1)
 		pulse(0);
 
-	return tmp;
+	return 0;
 }
 
 static int param_time_minutes_set(const char *buf, const struct kernel_param *kp)
@@ -427,7 +435,7 @@ static int param_time_minutes_set(const char *buf, const struct kernel_param *kp
 
 	param_set_uint(buf, kp);
 	calc_active_minutes();
-	return tmp;
+	return 0;
 }
 
 static int param_dimmer_set(const char *buf, const struct kernel_param *kp)
@@ -442,7 +450,7 @@ static int param_dimmer_set(const char *buf, const struct kernel_param *kp)
 
 	dimmer_pipe(tmp);
 
-	return tmp;
+	return 0;
 }
 
 static int param_dimmer_auto_set(const char *buf, const struct kernel_param *kp)
@@ -467,7 +475,7 @@ static int param_dimmer_auto_set(const char *buf, const struct kernel_param *kp)
 	else
 		pulse(0);
 
-	return tmp;
+	return 0;
 }
 
 static int param_dimmer_minutes_set(const char *buf, const struct kernel_param *kp)
@@ -487,7 +495,7 @@ static int param_dimmer_minutes_set(const char *buf, const struct kernel_param *
 		pulse(0);
 	}
 
-	return tmp;
+	return 0;
 }
 
 static int param_bl_range_set(const char *buf, const struct kernel_param *kp)
@@ -507,7 +515,7 @@ static int param_bl_range_set(const char *buf, const struct kernel_param *kp)
 	else
 		param_set_uint(buf, kp);
 
-	return tmp;
+	return 0;
 }
 
 static int param_freqs_set(const char *buf, const struct kernel_param *kp)
@@ -520,7 +528,7 @@ static int param_freqs_set(const char *buf, const struct kernel_param *kp)
 	if (tmp >= 50 && tmp <= 10*60000)
 		param_set_uint(buf, kp);
 
-	return tmp;
+	return 0;
 }
 
 static const struct kernel_param_ops enabled_param_ops = {
