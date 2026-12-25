@@ -94,7 +94,7 @@ void process_srcu(struct work_struct *work);
 		.batch_check0 = RCU_BATCH_INIT(name.batch_check0),	\
 		.batch_check1 = RCU_BATCH_INIT(name.batch_check1),	\
 		.batch_done = RCU_BATCH_INIT(name.batch_done),		\
-		.work = __DELAYED_WORK_INITIALIZER(name.work, process_srcu, 0),\
+		.work = __DELAYED_WORK_INITIALIZER(name.work, process_srcu),\
 		__SRCU_DEP_MAP_INIT(name)				\
 	}
 
