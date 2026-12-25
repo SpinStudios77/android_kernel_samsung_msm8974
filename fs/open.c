@@ -311,25 +311,42 @@ extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
  * We do this by temporarily clearing all FS-related capabilities and
  * switching the fsuid/fsgid around to the real ones.
  */
-SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+/**
+ * access_need_override_creds() - does access() need changed credentials?
+ *
+ * It must check with the real IDs, and with the capabilities that belong to
+ * them. For most processes the credentials are like that already.
+ *
+ * Return: true if a changed copy is needed
+ */
+static bool access_need_override_creds(void)
+{
+	const struct cred *cred = current_cred();
+
+	if (cred->fsuid != cred->uid || cred->fsgid != cred->gid)
+		return true;
+	if (issecure(SECURE_NO_SETUID_FIXUP))
+		return false;
+	if (cred->uid)
+		return !cap_isclear(cred->cap_effective);
+	return !cap_issubset(cred->cap_permitted, cred->cap_effective);
+}
+
+/**
+ * access_override_creds() - switches to a copy of the credentials with the
+ *	real IDs as effective ones
+ *
+ * Return: the credentials to go back to with revert_creds(), or NULL if there
+ *	was no memory
+ */
+static const struct cred *access_override_creds(void)
 {
 	const struct cred *old_cred;
 	struct cred *override_cred;
-	struct path path;
-	struct inode *inode;
-	struct vfsmount *mnt;
-	int res;
-
-#ifdef CONFIG_KSU
-	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
-#endif
-
-	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
-		return -EINVAL;
 
 	override_cred = prepare_creds();
 	if (!override_cred)
-		return -ENOMEM;
+		return NULL;
 
 	override_cred->fsuid = override_cred->uid;
 	override_cred->fsgid = override_cred->gid;
@@ -363,6 +380,32 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 	override_cred->non_rcu = 1;
 
 	old_cred = override_creds(override_cred);
+
+	/* override_creds() has its own reference */
+	put_cred(override_cred);
+	return old_cred;
+}
+
+SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+{
+	const struct cred *old_cred = NULL;
+	struct path path;
+	struct inode *inode;
+	struct vfsmount *mnt;
+	int res;
+
+#ifdef CONFIG_KSU
+	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+#endif
+
+	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+		return -EINVAL;
+
+	if (access_need_override_creds()) {
+		old_cred = access_override_creds();
+		if (!old_cred)
+			return -ENOMEM;
+	}
 
 	res = user_path_at(dfd, filename, LOOKUP_FOLLOW, &path);
 	if (res)
@@ -401,8 +444,8 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 out_path_release:
 	path_put(&path);
 out:
-	revert_creds(old_cred);
-	put_cred(override_cred);
+	if (old_cred)
+		revert_creds(old_cred);
 	return res;
 }
 
