@@ -78,11 +78,69 @@ static int msm_bus_rpm_compare_cdata(
 	return 0;
 }
 
-static int msm_bus_rpm_req(int ctx, uint32_t rsc_type, uint32_t key,
-	struct msm_bus_node_hw_info *hw_info, bool valid)
+/* Most messages that are on their way to the RPM at the same time */
+#define MSM_BUS_MAX_PENDING	16
+
+/**
+ * struct msm_bus_pending - Messages the RPM hasn't acknowledged yet
+ * @num: number of messages
+ * @msg_id: ids of the messages, in the order they were sent
+ */
+struct msm_bus_pending {
+	int num;
+	int msg_id[MSM_BUS_MAX_PENDING];
+};
+
+/**
+ * msm_bus_rpm_wait() - Wait until the RPM has acknowledged all messages
+ * @pending: messages to wait for, empty afterwards
+ *
+ * Every answer has to be collected, also after an error, because the driver
+ * of the RPM keeps a record for each message until then.
+ *
+ * Returns 0 or the first error the RPM reported.
+ */
+static int msm_bus_rpm_wait(struct msm_bus_pending *pending)
+{
+	int i, err, ret = 0;
+
+	for (i = 0; i < pending->num; i++) {
+		err = msm_rpm_wait_for_ack(pending->msg_id[i]);
+		if (err) {
+			MSM_BUS_WARN("RPM: Ack failed\n");
+			if (!ret)
+				ret = err;
+		}
+	}
+	pending->num = 0;
+
+	return ret;
+}
+
+/**
+ * msm_bus_rpm_send() - Send the bandwidth of one port to the RPM
+ * @ctx: ACTIVE_CTX or DUAL_CTX, the latter is the sleep set
+ * @rsc_type: type of the port (master or slave) for the RPM
+ * @key: name of the value for the RPM
+ * @hw_info: port and its bandwidth
+ * @valid: false to withdraw the request instead
+ * @pending: gets the id of the message, msm_bus_rpm_wait() has to be called
+ *	for it later
+ *
+ * Returns 0 or a negative error code.
+ */
+static int msm_bus_rpm_send(int ctx, uint32_t rsc_type, uint32_t key,
+	struct msm_bus_node_hw_info *hw_info, bool valid,
+	struct msm_bus_pending *pending)
 {
 	struct msm_rpm_request *rpm_req;
 	int ret = 0, msg_id;
+
+	if (pending->num == MSM_BUS_MAX_PENDING) {
+		ret = msm_bus_rpm_wait(pending);
+		if (ret)
+			return ret;
+	}
 
 	if (ctx == ACTIVE_CTX)
 		ctx = MSM_RPM_CTX_ACTIVE_SET;
@@ -122,12 +180,7 @@ static int msm_bus_rpm_req(int ctx, uint32_t rsc_type, uint32_t key,
 		ret = -ENXIO;
 		goto free_rpm_request;
 	}
-
-	ret = msm_rpm_wait_for_ack(msg_id);
-	if (ret) {
-		MSM_BUS_WARN("RPM: Ack failed\n");
-		goto free_rpm_request;
-	}
+	pending->msg_id[pending->num++] = msg_id;
 
 free_rpm_request:
 	msm_rpm_free_request(rpm_req);
@@ -135,56 +188,106 @@ free_rpm_request:
 	return ret;
 }
 
+/**
+ * msm_bus_rpm_send_ports() - Send the changed bandwidths of a list of ports
+ * @arb: ports with their bandwidth
+ * @num: number of ports
+ * @ctx: ACTIVE_CTX or DUAL_CTX
+ * @rsc_type: type of the ports (master or slave) for the RPM
+ * @key: name of the value for the RPM
+ * @valid: false to withdraw the requests instead
+ * @pending: gets the ids of the messages
+ *
+ * Several ports can belong to the same node, for example the two channels of
+ * the memory. The RPM only knows the node, so one message is enough if they
+ * ask for the same.
+ *
+ * Returns 0 or a negative error code.
+ */
+static int msm_bus_rpm_send_ports(struct msm_bus_node_hw_info *arb, int num,
+	int ctx, uint32_t rsc_type, uint32_t key, bool valid,
+	struct msm_bus_pending *pending)
+{
+	struct msm_bus_node_hw_info *last = NULL;
+	int i, ret;
+
+	for (i = 0; i < num; i++) {
+		if (!arb[i].dirty)
+			continue;
+
+		MSM_BUS_DBG("Type: %x HWID: %d, BW: %llu DIRTY: %d\n",
+			rsc_type, arb[i].hw_id, arb[i].bw, arb[i].dirty);
+
+		if (last && last->hw_id == arb[i].hw_id &&
+				last->bw == arb[i].bw)
+			continue;
+
+		ret = msm_bus_rpm_send(ctx, rsc_type, key, &arb[i], valid,
+			pending);
+		if (ret) {
+			MSM_BUS_ERR("RPM: Req fail: type:%x id:%d, bw:%llu\n",
+				rsc_type, arb[i].hw_id, arb[i].bw);
+			return ret;
+		}
+		last = &arb[i];
+	}
+
+	return 0;
+}
+
+/**
+ * msm_bus_rpm_clean_ports() - Note that the RPM knows all bandwidths
+ * @arb: ports with their bandwidth
+ * @num: number of ports
+ */
+static void msm_bus_rpm_clean_ports(struct msm_bus_node_hw_info *arb, int num)
+{
+	int i;
+
+	for (i = 0; i < num; i++)
+		arb[i].dirty = false;
+}
+
+/**
+ * msm_bus_rpm_commit_arb() - Tell the RPM all changed bandwidths of a fabric
+ * @fab_pdata: the fabric
+ * @ctx: ACTIVE_CTX or DUAL_CTX
+ * @rpm_data: not used
+ * @cd: bandwidths of the ports
+ * @valid: false to withdraw the requests instead
+ *
+ * The RPM needs about 0.25 ms for the answer to a message. It handles the
+ * messages in the order it gets them, so all are sent before the first answer
+ * is waited for. After an error all ports stay marked as changed and are sent
+ * again the next time.
+ *
+ * Returns 0 or a negative error code.
+ */
 static int msm_bus_rpm_commit_arb(struct msm_bus_fabric_registration
 	*fab_pdata, int ctx, void *rpm_data,
 	struct commit_data *cd, bool valid)
 {
-	int i, status = 0, rsc_type, key;
+	struct msm_bus_pending pending = { .num = 0 };
+	int status, err;
 
 	MSM_BUS_DBG("Context: %d\n", ctx);
-	rsc_type = RPM_BUS_MASTER_REQ;
-	key = RPM_MASTER_FIELD_BW;
-	for (i = 0; i < fab_pdata->nmasters; i++) {
-		if (cd->mas_arb[i].dirty) {
-			MSM_BUS_DBG("MAS HWID: %d, BW: %llu DIRTY: %d\n",
-				cd->mas_arb[i].hw_id,
-				cd->mas_arb[i].bw,
-				cd->mas_arb[i].dirty);
-			status = msm_bus_rpm_req(ctx, rsc_type, key,
-				&cd->mas_arb[i], valid);
-			if (status) {
-				MSM_BUS_ERR("RPM: Req fail: mas:%d, bw:%llu\n",
-					cd->mas_arb[i].hw_id,
-					cd->mas_arb[i].bw);
-				break;
-			} else {
-				cd->mas_arb[i].dirty = false;
-			}
-		}
-	}
+	status = msm_bus_rpm_send_ports(cd->mas_arb, fab_pdata->nmasters, ctx,
+		RPM_BUS_MASTER_REQ, RPM_MASTER_FIELD_BW, valid, &pending);
+	if (!status)
+		status = msm_bus_rpm_send_ports(cd->slv_arb,
+			fab_pdata->nslaves, ctx, RPM_BUS_SLAVE_REQ,
+			RPM_SLAVE_FIELD_BW, valid, &pending);
 
-	rsc_type = RPM_BUS_SLAVE_REQ;
-	key = RPM_SLAVE_FIELD_BW;
-	for (i = 0; i < fab_pdata->nslaves; i++) {
-		if (cd->slv_arb[i].dirty) {
-			MSM_BUS_DBG("SLV HWID: %d, BW: %llu DIRTY: %d\n",
-				cd->slv_arb[i].hw_id,
-				cd->slv_arb[i].bw,
-				cd->slv_arb[i].dirty);
-			status = msm_bus_rpm_req(ctx, rsc_type, key,
-				&cd->slv_arb[i], valid);
-			if (status) {
-				MSM_BUS_ERR("RPM: Req fail: slv:%d, bw:%llu\n",
-					cd->slv_arb[i].hw_id,
-					cd->slv_arb[i].bw);
-				break;
-			} else {
-				cd->slv_arb[i].dirty = false;
-			}
-		}
-	}
+	err = msm_bus_rpm_wait(&pending);
+	if (!status)
+		status = err;
+	if (status)
+		return status;
 
-	return status;
+	msm_bus_rpm_clean_ports(cd->mas_arb, fab_pdata->nmasters);
+	msm_bus_rpm_clean_ports(cd->slv_arb, fab_pdata->nslaves);
+
+	return 0;
 }
 
 /**
