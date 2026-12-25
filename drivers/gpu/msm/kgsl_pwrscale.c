@@ -14,6 +14,8 @@
 #include <linux/export.h>
 #include <linux/kernel.h>
 
+#include <mach/gfx3d.h>
+
 #include "kgsl.h"
 #include "kgsl_pwrscale.h"
 #include "kgsl_device.h"
@@ -382,6 +384,64 @@ int kgsl_devfreq_del_notifier(struct device *dev, struct notifier_block *nb)
 }
 EXPORT_SYMBOL(kgsl_devfreq_del_notifier);
 
+/**
+ * kgsl_pwrscale_update_speeds() - tell devfreq about new speeds and voltages
+ * @device: the GPU
+ *
+ * The caller holds the lock of the GPU's devfreq, if there is one already, and
+ * the GPU's mutex.
+ */
+void kgsl_pwrscale_update_speeds(struct kgsl_device *device)
+{
+	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct devfreq_msm_adreno_tz_data *data =
+		pwrscale->ext_profile.private_data;
+	struct devfreq *devfreq = pwrscale->devfreqptr;
+	int i, levels = pwr->num_pwrlevels - 1;
+	int previous = -1, min = -1, max = -1;
+	unsigned int now, factory;
+
+	/* devfreq remembers some speeds: those of the same levels, please */
+	for (i = 0; devfreq && i < levels; i++) {
+		if (devfreq->previous_freq == pwrscale->freq_table[i])
+			previous = i;
+		if (devfreq->min_freq == pwrscale->freq_table[i])
+			min = i;
+		if (devfreq->max_freq == pwrscale->freq_table[i])
+			max = i;
+	}
+	/* do not include the 'off' level */
+	for (i = 0; i < levels; i++)
+		pwrscale->freq_table[i] = pwr->pwrlevels[i].gpu_freq;
+	if (previous >= 0)
+		devfreq->previous_freq = pwrscale->freq_table[previous];
+	if (min >= 0)
+		devfreq->min_freq = pwrscale->freq_table[min];
+	if (max >= 0)
+		devfreq->max_freq = pwrscale->freq_table[max];
+
+	if (data == NULL)
+		return;
+	/*
+	 * The governor's numbers fit the factory's speeds. A slower level that is
+	 * closer to the faster one than it was is good for more load.
+	 */
+	for (i = 0; i < MSM_ADRENO_MAX_PWRLEVELS; i++)
+		data->scale[i] = 100;
+	for (i = 0; i + 1 < levels; i++) {
+		now = pwr->pwrlevels[i + 1].gpu_freq /
+			(pwr->pwrlevels[i].gpu_freq / 1000);
+		factory = pwr->factory_freq[i + 1] /
+			(pwr->factory_freq[i] / 1000);
+		if (factory)
+			data->scale[i] = now * 100 / factory;
+	}
+	data->split = levels > 1 &&
+		gfx3d_get_step(pwr->pwrlevels[0].gpu_freq) !=
+		gfx3d_get_step(pwr->pwrlevels[1].gpu_freq);
+}
+
 /*
  * kgsl_pwrscale_init - Initialize pwrscale.
  * @dev: The device
@@ -398,7 +458,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	struct msm_adreno_extended_profile *ext_profile;
 	struct devfreq_dev_profile *profile;
 	struct devfreq_msm_adreno_tz_data *data;
-	int i, out = 0;
+	int out;
 	int ret;
 
 	device = dev_get_drvdata(dev);
@@ -417,9 +477,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	/* Let's start with 10 ms and tune in later */
 	profile->polling_ms = 10;
 
-	/* do not include the 'off' level or duplicate freq. levels */
-	for (i = 0; i < (pwr->num_pwrlevels - 1); i++)
-		pwrscale->freq_table[out++] = pwr->pwrlevels[i].gpu_freq;
+	kgsl_pwrscale_update_speeds(device);
 
 	/*
 	 * Max_state is the number of valid power levels.

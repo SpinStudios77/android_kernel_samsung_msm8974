@@ -11,6 +11,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/err.h>
 #include <linux/ctype.h>
@@ -20,11 +21,13 @@
 #include <linux/clk.h>
 #include <linux/iopoll.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spmi.h>
 
 #include <mach/rpm-regulator-smd.h>
 #include <mach/socinfo.h>
 #include <mach/rpm-smd.h>
 #include <mach/clock-generic.h>
+#include <mach/gfx3d.h>
 
 #include "clock-local2.h"
 #include "clock-pll.h"
@@ -756,155 +759,6 @@ static struct pll_vote_clk gpll0_clk_src = {
 	},
 };
 
-/*
- * A GPU clock that the power controller (RPM) doesn't offer
- *
- * The RPM owns the clock and the voltage of the GPU. Its fastest speed is
- * 550 MHz at 1.02 V: MMPLL2, which runs at 1100 MHz, divided by 2. GPLL0 with
- * its fixed 600 MHz is connected to the same selector, and this processor is
- * allowed to switch it. The RPM doesn't get to know that, so the voltage stays
- * the one for 550 MHz. Most chips can do 600 MHz with it, but nobody promised
- * that: kgsl only asks for this rate if the user has chosen it.
- */
-#define GFX3D_CFG_RCGR			0x4004
-#define GFX3D_CFG_MMPLL2_DIV2		0x0303
-#define GFX3D_CFG_GPLL0			0x0501
-#define GFX3D_RPM_MAX_RATE		578000000UL
-
-static struct clk_ops clk_ops_gfx3d;
-static bool gfx3d_on_gpll0;
-
-/**
- * gfx3d_select() - make the GPU's clock selector take another source
- * @cfg: source and divider, the value for CFG_RCGR
- *
- * Both sources have to run. The selector changes without glitches, so the GPU
- * may be busy.
- *
- * Return: 0, or -EBUSY if the selector didn't take it
- */
-static int gfx3d_select(u32 cfg)
-{
-	u32 cmd;
-	int n;
-
-	writel_relaxed(cfg, MMSS_REG_BASE(GFX3D_CFG_RCGR));
-	/* the update must not come before the new value */
-	mb();
-	cmd = readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR));
-	writel_relaxed(cmd | BIT(0), MMSS_REG_BASE(GFX3D_CMD_RCGR));
-	/* the selector clears the bit when it is done */
-	mb();
-	for (n = 0; n < 500; n++) {
-		if (!(readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR)) & BIT(0)))
-			return 0;
-		udelay(1);
-	}
-	return -EBUSY;
-}
-
-/**
- * gfx3d_enter_gpll0() - run the GPU at 600 MHz if that is the rate asked for
- * @rate: the rate asked for; the RPM has done what it can for it
- *
- * If anything isn't as expected the GPU just stays at the RPM's rate.
- */
-static void gfx3d_enter_gpll0(unsigned long rate)
-{
-	int n;
-
-	if (rate <= GFX3D_RPM_MAX_RATE || gfx3d_on_gpll0)
-		return;
-	for (n = 0; readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR)) !=
-			GFX3D_CFG_MMPLL2_DIV2; n++) {
-		if (n == 500) {
-			pr_warn_once("gfx3d: unknown setting %x, no %lu Hz\n",
-				readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR)),
-				rate);
-			return;
-		}
-		udelay(1);
-	}
-	if (clk_prepare_enable(&gpll0_clk_src.c))
-		return;
-	if (gfx3d_select(GFX3D_CFG_GPLL0)) {
-		pr_warn_once("gfx3d: can't switch to GPLL0\n");
-		gfx3d_select(GFX3D_CFG_MMPLL2_DIV2);
-		clk_disable_unprepare(&gpll0_clk_src.c);
-		return;
-	}
-	gfx3d_on_gpll0 = true;
-}
-
-/**
- * gfx3d_leave_gpll0() - restore the RPM's setting before the RPM gets a request
- *
- * It believes that the GPU runs from MMPLL2, so that PLL is still on. Without
- * this it would do nothing if the next rate is 550 MHz.
- */
-static void gfx3d_leave_gpll0(void)
-{
-	if (!gfx3d_on_gpll0)
-		return;
-	if (gfx3d_select(GFX3D_CFG_MMPLL2_DIV2))
-		pr_err("gfx3d: can't switch back to MMPLL2\n");
-	clk_disable_unprepare(&gpll0_clk_src.c);
-	gfx3d_on_gpll0 = false;
-}
-
-/**
- * gfx3d_clk_prepare() - switch the GPU's clock on
- * @c: the clock
- *
- * Return: 0 or the error of the RPM
- */
-static int gfx3d_clk_prepare(struct clk *c)
-{
-	int rc = clk_ops_rpm.prepare(c);
-
-	if (!rc)
-		gfx3d_enter_gpll0(c->rate);
-	return rc;
-}
-
-/**
- * gfx3d_clk_unprepare() - switch the GPU's clock off
- * @c: the clock
- */
-static void gfx3d_clk_unprepare(struct clk *c)
-{
-	gfx3d_leave_gpll0();
-	clk_ops_rpm.unprepare(c);
-}
-
-/**
- * gfx3d_clk_set_rate() - change the rate of the GPU's clock
- * @c: the clock
- * @rate: new rate in Hz
- *
- * Return: 0 or the error of the RPM
- */
-static int gfx3d_clk_set_rate(struct clk *c, unsigned long rate)
-{
-	int rc;
-
-	gfx3d_leave_gpll0();
-	rc = clk_ops_rpm.set_rate(c, rate);
-	if (!rc && c->prepare_count)
-		gfx3d_enter_gpll0(rate);
-	return rc;
-}
-
-/** gfx3d_clk_init() - let the functions above handle the GPU's clock */
-static void __init gfx3d_clk_init(void)
-{
-	clk_ops_gfx3d = clk_ops_rpm;
-	clk_ops_gfx3d.prepare = gfx3d_clk_prepare;
-	clk_ops_gfx3d.unprepare = gfx3d_clk_unprepare;
-	clk_ops_gfx3d.set_rate = gfx3d_clk_set_rate;
-	gfx3d_clk_src.c.ops = &clk_ops_gfx3d;
-}
-
 static struct pll_vote_clk gpll1_clk_src = {
 	.en_reg = (void __iomem *)APCS_GPLL_ENA_VOTE_REG,
 	.en_mask = BIT(1),
@@ -979,6 +833,374 @@ static struct pll_clk mmpll3_clk_src = {
 		CLK_INIT(mmpll3_clk_src.c),
 	},
 };
+
+/*
+ * The speeds and voltages of the GPU
+ *
+ * The power controller (RPM) owns the clock and the voltage of the GPU. It has
+ * three settings: 200, 320 and 550 MHz, each with a voltage of its own. They fit
+ * the worst chips; most can do a lot more with the same voltage.
+ *
+ * This processor can't change the voltage, but it is allowed to use the clock
+ * selector. So the RPM gets asked for the setting that has the wanted voltage,
+ * and then the selector is switched to another source or divider. The RPM
+ * doesn't get to know that. Its own value has to be back before it gets the next
+ * request, or it believes that there is nothing to do.
+ *
+ * gfx3d_speeds[] contains all speeds for which there is a source, and the
+ * voltage for each. In the beginning that is the factory's one: the lowest that
+ * is made for at least this speed. Whoever wants less has to choose that with
+ * gfx3d_set_step(), because no chip has to manage it.
+ */
+#define GFX3D_CFG_RCGR			0x4004
+
+/**
+ * struct gfx3d_speed - a speed of the GPU
+ * @rate: in Hz, what kgsl asks for
+ * @cfg: source and divider, the value for CFG_RCGR
+ * @src: the source, NULL for the RPM's own PLL. That one only runs with the
+ *	highest voltage.
+ * @step: the voltage it gets
+ */
+struct gfx3d_speed {
+	unsigned long rate;
+	u32 cfg;
+	struct clk *src;
+	int step;
+};
+
+static struct gfx3d_speed gfx3d_speeds[] = {
+	{ 600000000, 0x0501, &gpll0_clk_src.c },	/*  600 / 1   */
+	{ 583000000, 0x0203, &mmpll1_clk_src.c },	/* 1167 / 2   */
+	{ 550000000, 0x0303, NULL },			/* 1100 / 2   */
+	{ 533000000, 0x0102, &mmpll0_clk_src.c },	/*  800 / 1.5 */
+	{ 467000000, 0x0204, &mmpll1_clk_src.c },	/* 1167 / 2.5 */
+	{ 400000000, 0x0502, &gpll0_clk_src.c },	/*  600 / 1.5 */
+	{ 320000000, 0x0104, &mmpll0_clk_src.c },	/*  800 / 2.5 */
+	{ 300000000, 0x0503, &gpll0_clk_src.c },	/*  600 / 2   */
+	{ 240000000, 0x0504, &gpll0_clk_src.c },	/*  600 / 2.5 */
+	{ 200000000, 0x0505, &gpll0_clk_src.c },	/*  600 / 3   */
+};
+
+/* The RPM's three settings: what to ask for, and what it writes to CFG_RCGR */
+static const struct {
+	unsigned long rate;
+	u32 cfg;
+} gfx3d_rpm[GFX3D_STEPS] = {
+	[GFX3D_LOW]	= { 200000000, 0x0505 },
+	[GFX3D_NOMINAL]	= { 320000000, 0x0104 },
+	[GFX3D_HIGH]	= { 550000000, 0x0303 },
+};
+
+/* The voltages in mV: typical ones until gfx3d_measure() has seen the real ones */
+static int gfx3d_mv[GFX3D_STEPS] = { 815, 925, 1020 };
+
+static struct clk_ops clk_ops_gfx3d;
+/* The speed that isn't the RPM's, if the GPU runs with one, and its own value */
+static const struct gfx3d_speed *gfx3d_own;
+static u32 gfx3d_rpm_cfg;
+/* Is this a chip for which the values above are right? */
+static bool gfx3d_ready;
+
+/**
+ * gfx3d_find() - find a speed
+ * @rate: speed in Hz
+ *
+ * Return: the entry of gfx3d_speeds[], or NULL if it isn't one of them
+ */
+static struct gfx3d_speed *gfx3d_find(unsigned long rate)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(gfx3d_speeds); i++)
+		if (gfx3d_speeds[i].rate == rate)
+			return &gfx3d_speeds[i];
+	return NULL;
+}
+
+/**
+ * gfx3d_factory_step() - the voltage that the factory gives a speed
+ * @rate: speed in Hz
+ *
+ * Return: the lowest one that is made for at least this speed, or the highest
+ */
+static int gfx3d_factory_step(unsigned long rate)
+{
+	int step;
+
+	for (step = 0; step < GFX3D_HIGH; step++)
+		if (gfx3d_rpm[step].rate >= rate)
+			break;
+	return step;
+}
+
+/**
+ * gfx3d_measure() - read the voltage of a setting from the power chip
+ * @step: the setting that the RPM has just made
+ *
+ * The RPM may use other voltages on other chips. Everybody may read them: S4 of
+ * the PM8841 supplies the GPU, 5 mV for each number.
+ */
+static void gfx3d_measure(int step)
+{
+	static bool done[GFX3D_STEPS];
+	struct spmi_controller *ctrl;
+	u8 v;
+
+	if (done[step])
+		return;
+	ctrl = spmi_busnum_to_ctrl(0);
+	if (!ctrl || spmi_ext_register_readl(ctrl, 5, 0x1d41, &v, 1))
+		return;
+	done[step] = true;
+	if (v * 5 >= 500 && v * 5 <= 1275)
+		gfx3d_mv[step] = v * 5;
+}
+
+/**
+ * gfx3d_select() - make the GPU's clock selector take another source
+ * @cfg: source and divider, the value for CFG_RCGR
+ *
+ * Both sources have to run. The selector changes without glitches, so the GPU
+ * may be busy.
+ *
+ * Return: 0, or -EBUSY if the selector didn't take it
+ */
+static int gfx3d_select(u32 cfg)
+{
+	u32 cmd;
+	int n;
+
+	writel_relaxed(cfg, MMSS_REG_BASE(GFX3D_CFG_RCGR));
+	/* the update must not come before the new value */
+	mb();
+	cmd = readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR));
+	writel_relaxed(cmd | BIT(0), MMSS_REG_BASE(GFX3D_CMD_RCGR));
+	/* the selector clears the bit when it is done */
+	mb();
+	for (n = 0; n < 500; n++) {
+		if (!(readl_relaxed(MMSS_REG_BASE(GFX3D_CMD_RCGR)) & BIT(0)))
+			return 0;
+		udelay(1);
+	}
+	return -EBUSY;
+}
+
+/**
+ * gfx3d_enter() - switch from the RPM's speed to the one that is wanted
+ * @s: the speed; the RPM has already set its voltage
+ *
+ * If anything isn't as expected the GPU just stays at the RPM's speed.
+ */
+static void gfx3d_enter(const struct gfx3d_speed *s)
+{
+	int n, step;
+	u32 cfg;
+
+	for (n = 0; n < 500; n++) {
+		cfg = readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR));
+		if (cfg == gfx3d_rpm[s->step].cfg) {
+			gfx3d_measure(s->step);
+			break;
+		}
+		udelay(1);
+	}
+	if (cfg == s->cfg)
+		return;
+	/* Somebody else may need a higher voltage. A lower one is no good. */
+	for (step = s->step; step < GFX3D_STEPS; step++)
+		if (cfg == gfx3d_rpm[step].cfg)
+			break;
+	if (step == GFX3D_STEPS || !s->src) {
+		pr_warn_once("gfx3d: unknown setting %x, no %lu Hz\n", cfg,
+				s->rate);
+		return;
+	}
+	if (clk_prepare_enable(s->src)) {
+		pr_warn_once("gfx3d: no source for %lu Hz\n", s->rate);
+		return;
+	}
+	if (gfx3d_select(s->cfg)) {
+		pr_warn_once("gfx3d: can't switch to %lu Hz\n", s->rate);
+		gfx3d_select(cfg);
+		clk_disable_unprepare(s->src);
+		return;
+	}
+	gfx3d_rpm_cfg = cfg;
+	gfx3d_own = s;
+}
+
+/**
+ * gfx3d_leave() - restore the RPM's setting before the RPM gets a request
+ *
+ * It believes that the GPU still uses the source it has chosen, so that one is
+ * still on.
+ */
+static void gfx3d_leave(void)
+{
+	if (!gfx3d_own)
+		return;
+	/* If the RPM has written something in the meantime, that has to stay. */
+	if (readl_relaxed(MMSS_REG_BASE(GFX3D_CFG_RCGR)) == gfx3d_own->cfg &&
+			gfx3d_select(gfx3d_rpm_cfg))
+		pr_err("gfx3d: can't switch back from %lu Hz\n",
+				gfx3d_own->rate);
+	clk_disable_unprepare(gfx3d_own->src);
+	gfx3d_own = NULL;
+}
+
+/**
+ * gfx3d_clk_prepare() - switch the GPU's clock on
+ * @c: the clock
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_clk_prepare(struct clk *c)
+{
+	const struct gfx3d_speed *s = gfx3d_find(c->rate);
+	unsigned long rate = c->rate;
+	int rc;
+
+	/* This asks the RPM for c->rate. The caller holds the clock's lock. */
+	if (s)
+		c->rate = gfx3d_rpm[s->step].rate;
+	rc = clk_ops_rpm.prepare(c);
+	c->rate = rate;
+	if (!rc && s)
+		gfx3d_enter(s);
+	return rc;
+}
+
+/**
+ * gfx3d_clk_unprepare() - switch the GPU's clock off
+ * @c: the clock
+ */
+static void gfx3d_clk_unprepare(struct clk *c)
+{
+	gfx3d_leave();
+	clk_ops_rpm.unprepare(c);
+}
+
+/**
+ * gfx3d_clk_set_rate() - change the rate of the GPU's clock
+ * @c: the clock
+ * @rate: new rate in Hz
+ *
+ * Return: 0 or the error of the RPM
+ */
+static int gfx3d_clk_set_rate(struct clk *c, unsigned long rate)
+{
+	const struct gfx3d_speed *s = gfx3d_find(rate);
+	int rc;
+
+	gfx3d_leave();
+	rc = clk_ops_rpm.set_rate(c, s ? gfx3d_rpm[s->step].rate : rate);
+	if (!rc && s && c->prepare_count)
+		gfx3d_enter(s);
+	return rc;
+}
+
+/**
+ * gfx3d_get_info() - list the speeds of the GPU
+ * @index: 0 for the fastest one, and so on
+ * @info: gets the speed and its voltages
+ *
+ * Return: 0, or -EINVAL if there are no more, or -ENODEV if this chip has no
+ * table
+ */
+int gfx3d_get_info(unsigned int index, struct gfx3d_info *info)
+{
+	const struct gfx3d_speed *s = &gfx3d_speeds[index];
+
+	if (!gfx3d_ready)
+		return -ENODEV;
+	if (index >= ARRAY_SIZE(gfx3d_speeds))
+		return -EINVAL;
+	info->rate = s->rate;
+	info->step = s->step;
+	info->factory = gfx3d_factory_step(s->rate);
+	info->lowest = s->src ? GFX3D_LOW : GFX3D_HIGH;
+	return 0;
+}
+EXPORT_SYMBOL(gfx3d_get_info);
+
+/**
+ * gfx3d_get_step() - which voltage does a speed get?
+ * @rate: speed in Hz
+ *
+ * Return: enum gfx3d_step, or a negative error if the speed isn't in the table
+ */
+int gfx3d_get_step(unsigned long rate)
+{
+	const struct gfx3d_speed *s = gfx3d_find(rate);
+
+	if (!gfx3d_ready)
+		return -ENODEV;
+	return s ? s->step : -EINVAL;
+}
+EXPORT_SYMBOL(gfx3d_get_step);
+
+/**
+ * gfx3d_set_step() - choose the voltage for a speed
+ * @rate: speed in Hz
+ * @step: enum gfx3d_step
+ *
+ * Return: 0, -EINVAL if that isn't possible, or -EBUSY if the GPU runs at this
+ * speed
+ */
+int gfx3d_set_step(unsigned long rate, int step)
+{
+	struct gfx3d_speed *s = gfx3d_find(rate);
+	struct clk *c = &gfx3d_clk_src.c;
+	int rc = 0;
+
+	if (!gfx3d_ready)
+		return -ENODEV;
+	if (!s || step < 0 || step >= GFX3D_STEPS ||
+			(!s->src && step != GFX3D_HIGH))
+		return -EINVAL;
+	mutex_lock(&c->prepare_lock);
+	if (s->step != step && c->prepare_count && c->rate == rate)
+		rc = -EBUSY;
+	else
+		s->step = step;
+	mutex_unlock(&c->prepare_lock);
+	return rc;
+}
+EXPORT_SYMBOL(gfx3d_set_step);
+
+/**
+ * gfx3d_step_mv() - the voltage of a setting
+ * @step: enum gfx3d_step
+ *
+ * Return: the voltage in mV, 0 if there is no such setting
+ */
+int gfx3d_step_mv(int step)
+{
+	return step >= 0 && step < GFX3D_STEPS ? gfx3d_mv[step] : 0;
+}
+EXPORT_SYMBOL(gfx3d_step_mv);
+
+/**
+ * gfx3d_clk_init() - let the functions above handle the GPU's clock
+ *
+ * MSM8974Pro has other PLL rates, so the RPM's three settings have to do there.
+ */
+static void __init gfx3d_clk_init(void)
+{
+	int i;
+
+	if (!cpu_is_msm8974())
+		return;
+	for (i = 0; i < ARRAY_SIZE(gfx3d_speeds); i++)
+		gfx3d_speeds[i].step = gfx3d_factory_step(gfx3d_speeds[i].rate);
+	clk_ops_gfx3d = clk_ops_rpm;
+	clk_ops_gfx3d.prepare = gfx3d_clk_prepare;
+	clk_ops_gfx3d.unprepare = gfx3d_clk_unprepare;
+	clk_ops_gfx3d.set_rate = gfx3d_clk_set_rate;
+	gfx3d_clk_src.c.ops = &clk_ops_gfx3d;
+	gfx3d_ready = true;
+}
 
 static DEFINE_CLK_VOTER(pnoc_msmbus_clk, &pnoc_clk.c, LONG_MAX);
 static DEFINE_CLK_VOTER(snoc_msmbus_clk, &snoc_clk.c, LONG_MAX);

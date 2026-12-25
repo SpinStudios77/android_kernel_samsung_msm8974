@@ -23,6 +23,16 @@ struct xstats {
 	int mod;
 };
 
+/**
+ * struct devfreq_msm_adreno_tz_data - what kgsl and the governor share
+ * @nb: tells the governor when the GPU has finished something
+ * @bin: times since the last decision about the speed
+ * @bus: the same for the bandwidth, and its limits
+ * @device_id: number of the GPU
+ * @split: the second fastest level needs less voltage than the fastest one
+ * @scale: how much load the level after each one can take over, in percent of
+ *	what it could with the factory's speeds
+ */
 struct devfreq_msm_adreno_tz_data {
 	struct notifier_block nb;
 	struct {
@@ -43,6 +53,8 @@ struct devfreq_msm_adreno_tz_data {
 		uint64_t *ib;
 	} bus;
 	unsigned int device_id;
+	bool split;
+	unsigned int scale[MSM_ADRENO_MAX_PWRLEVELS];
 };
 
 struct devfreq_conservative_data {

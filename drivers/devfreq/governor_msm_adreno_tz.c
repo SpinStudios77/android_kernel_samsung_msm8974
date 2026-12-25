@@ -94,6 +94,14 @@ module_param_array(local_down, uint, NULL, 0644);
 static unsigned int local_try[] = { 66, 25, 0 };
 module_param_array(local_try, uint, NULL, 0644);
 
+/*
+ * If the user has given the second fastest level less voltage than the fastest
+ * one, these two aren't the same any more: load in percent from which on the
+ * second one is too slow, and up to which it is enough.
+ */
+static unsigned int local_split[] = { 90, 75 };
+module_param_array(local_split, uint, NULL, 0644);
+
 /* Shortest time to judge the load, about a frame at 60 Hz */
 #define LOCAL_WINDOW		15000
 /* So many decisions in a row have to agree before the GPU gets slower */
@@ -104,6 +112,7 @@ module_param_array(local_try, uint, NULL, 0644);
 
 /**
  * local_decision() - choose a power level from the load
+ * @priv: what kgsl says about the levels
  * @level: current level, 0 is the fastest one
  * @slowest: number of the slowest level
  * @total: microseconds since the last decision
@@ -116,7 +125,8 @@ module_param_array(local_try, uint, NULL, 0644);
  * frames that wouldn't be ready in time otherwise.
  *
  * 600 MHz need the same voltage as 550 MHz, so they cost the same for each
- * frame. From 320 MHz it goes directly to the fastest level that is allowed.
+ * frame. From 320 MHz it goes directly to the fastest level that is allowed,
+ * unless the user has changed the voltages.
  *
  * How much longer the work takes on a slower level depends on how often the
  * GPU waits for the memory: at 320 MHz it is between 1.2 and 1.7 times. If
@@ -125,11 +135,12 @@ module_param_array(local_try, uint, NULL, 0644);
  *
  * Return: number of levels to go, negative for faster ones
  */
-static int local_decision(int level, int slowest, u32 total, u32 busy)
+static int local_decision(const struct devfreq_msm_adreno_tz_data *priv,
+		int level, int slowest, u32 total, u32 busy)
 {
 	static unsigned int calm, wait = LOCAL_WAIT_MIN, since = LOCAL_WAIT_MAX;
 	static bool tried;
-	unsigned int load;
+	unsigned int load, scale;
 	int i = clamp_t(int, level - (LOCAL_FAST - 1), 0,
 			ARRAY_SIZE(local_up) - 1);
 
@@ -145,10 +156,19 @@ static int local_decision(int level, int slowest, u32 total, u32 busy)
 	 * kgsl refuses levels above the limits of the user and of the thermal
 	 * daemon. Try now and then whether the limit is still there.
 	 */
-	if (level > 0 && level < LOCAL_FAST && load > local_try[0] &&
-			since >= LOCAL_WAIT_MIN) {
+	if (level > 0 && level < LOCAL_FAST && since >= LOCAL_WAIT_MIN &&
+			load > (priv->split ? local_split[0] : local_try[0])) {
 		calm = since = 0;
 		return -level;
+	}
+	if (level == 0 && priv->split) {
+		if (load > local_split[1])
+			calm = 0;
+		else if (++calm >= LOCAL_CALM) {
+			calm = since = 0;
+			return 1;
+		}
+		return 0;
 	}
 	if (level >= LOCAL_FAST && load >= local_up[i]) {
 		/* Too slow. If that was a try, be more patient with the next. */
@@ -156,22 +176,24 @@ static int local_decision(int level, int slowest, u32 total, u32 busy)
 			wait = min_t(unsigned int, wait * 2, LOCAL_WAIT_MAX);
 		tried = false;
 		calm = since = 0;
-		return level == LOCAL_FAST ? -level : -1;
+		return level == LOCAL_FAST && !priv->split ? -level : -1;
 	}
 	if (tried && since >= LOCAL_WAIT_MIN) {
 		/* The slower level has been good enough for a while */
 		tried = false;
 		wait = LOCAL_WAIT_MIN;
 	}
-	if (level >= slowest || load > local_try[i]) {
+	/* Level 0 and 1 have a common number, see LOCAL_FAST. */
+	scale = priv->scale[max(level, LOCAL_FAST - 1)];
+	if (level >= slowest || load > local_try[i] * scale / 100) {
 		calm = 0;
 		return 0;
 	}
-	if (load > local_down[i] && since < wait)
+	if (load > local_down[i] * scale / 100 && since < wait)
 		return 0;
 	if (++calm < LOCAL_CALM)
 		return 0;
-	tried = load > local_down[i];
+	tried = load > local_down[i] * scale / 100;
 	calm = since = 0;
 	return level < LOCAL_FAST ? LOCAL_FAST - level : 1;
 }
@@ -313,7 +335,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 		busy_bin = 0;
 		frame_flag = 0;
 	} else if (local) {
-		val = local_decision(level, min_level,
+		val = local_decision(priv, level, min_level,
 				priv->bin.total_time,
 				priv->bin.busy_time);
 	} else {

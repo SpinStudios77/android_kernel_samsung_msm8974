@@ -83,6 +83,11 @@ struct kgsl_pwr_constraint {
  * @bus_index - default bus index into the bus_ib table
  * @bus_ib - the set of unique ib requests needed for the bus calculation
  * @constraint - currently active power constraint
+ * @factory_freq - speed of each level according to the device tree
+ * @bus_table - the table of bandwidths
+ * @bus_row - the row of it for each level, as its voltage allows
+ * @voltage_fallback - the GPU hung, so it has the factory's voltages again
+ * @fallback_work - restores the factory's voltages
  */
 
 struct kgsl_pwrctrl {
@@ -116,6 +121,11 @@ struct kgsl_pwrctrl {
 	unsigned int bus_index[KGSL_MAX_PWRLEVELS];
 	uint64_t bus_ib[KGSL_MAX_PWRLEVELS];
 	struct kgsl_pwr_constraint constraint;
+	unsigned int factory_freq[KGSL_MAX_PWRLEVELS];
+	struct msm_bus_scale_pdata *bus_table;
+	unsigned int bus_row[KGSL_MAX_PWRLEVELS];
+	bool voltage_fallback;
+	struct work_struct fallback_work;
 };
 
 void kgsl_pwrctrl_irq(struct kgsl_device *device, int state);
@@ -130,6 +140,7 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	unsigned int level);
 void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 	bool on);
+void kgsl_pwrctrl_gpu_hung(struct kgsl_device *device);
 int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device);
 void kgsl_pwrctrl_uninit_sysfs(struct kgsl_device *device);
 void kgsl_pwrctrl_enable(struct kgsl_device *device);

@@ -44,6 +44,7 @@ struct kgsl_pwrscale {
 };
 
 int kgsl_pwrscale_init(struct device *dev, const char *governor);
+void kgsl_pwrscale_update_speeds(struct kgsl_device *device);
 void kgsl_pwrscale_close(struct kgsl_device *device);
 
 void kgsl_pwrscale_update(struct kgsl_device *device);

@@ -16,6 +16,7 @@
 #include <asm/page.h>
 #include <linux/pm_runtime.h>
 #include <mach/msm_iomap.h>
+#include <mach/gfx3d.h>
 #include <mach/msm_bus.h>
 #include <mach/msm_bus_board.h>
 #include <linux/ktime.h>
@@ -128,11 +129,59 @@ static inline int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, int level)
 	return level;
 }
 
+/*
+ * If the graphics memory (OCMEM) is asked for more bandwidth than this, the
+ * power controller raises the voltage and the speed of the GPU by itself. Bytes
+ * per second for each voltage.
+ */
+static const u64 ocmem_limit[GFX3D_STEPS] = {
+	[GFX3D_LOW]	= 3000000000ULL,
+	[GFX3D_NOMINAL]	= 5120000000ULL,
+	[GFX3D_HIGH]	= ~0ULL,
+};
+
+/**
+ * update_bus_rows() - choose the bandwidth for each level
+ * @pwr: the GPU's power settings
+ *
+ * The device tree has a row of the bus table for each level. If a level gets
+ * less voltage than the factory gave it, that may be too much for OCMEM. Then it
+ * gets the row with the most bandwidth to the main memory that is allowed.
+ */
+static void update_bus_rows(struct kgsl_pwrctrl *pwr)
+{
+	struct msm_bus_vectors *v;
+	int i, n, step;
+	u64 ddr, best;
+
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
+		pwr->bus_row[i] = pwr->pwrlevels[i].bus_freq;
+		step = gfx3d_get_step(pwr->pwrlevels[i].gpu_freq);
+		if (step < 0 || pwr->bus_table == NULL ||
+			pwr->bus_row[i] >= pwr->bus_table->num_usecases ||
+			pwr->bus_table->usecase[0].num_paths < 2)
+			continue;
+		v = pwr->bus_table->usecase[pwr->bus_row[i]].vectors;
+		if (v[1].ib <= ocmem_limit[step])
+			continue;
+		ddr = v[0].ib;
+		best = 0;
+		for (n = 1; n < pwr->bus_table->num_usecases; n++) {
+			v = pwr->bus_table->usecase[n].vectors;
+			if (v[1].ib > ocmem_limit[step] || v[0].ib > ddr ||
+				v[0].ib < best)
+				continue;
+			best = v[0].ib;
+			pwr->bus_row[i] = n;
+		}
+	}
+}
+
 void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 			bool on)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int cur = pwr->pwrlevels[pwr->active_pwrlevel].bus_freq;
+	int cur = pwr->bus_row[pwr->active_pwrlevel];
 	int buslevel = 0;
 	if (!pwr->pcl)
 		return;
@@ -153,12 +202,29 @@ void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_buslevel_update);
 
+/**
+ * change_bus() - ask for the bandwidth of the active level
+ * @device: the GPU
+ * @pwrlevel: its active level
+ */
+static void change_bus(struct kgsl_device *device,
+				struct kgsl_pwrlevel *pwrlevel)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	kgsl_pwrctrl_buslevel_update(device, true);
+	if (test_bit(KGSL_PWRFLAGS_AXI_ON, &pwr->power_flags))
+		if (pwr->ebi1_clk)
+			clk_set_rate(pwr->ebi1_clk, pwrlevel->bus_freq);
+}
+
 void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 				unsigned int new_level)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct kgsl_pwrlevel *pwrlevel;
-	int delta, level;
+	int delta, level, step;
+	bool more_voltage;
 
 	/* Adjust the power level to the current constraints */
 	new_level = _adjust_pwrlevel(pwr, new_level);
@@ -182,10 +248,14 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	pwr->bus_mod = 0;
 	pwrlevel = &pwr->pwrlevels[pwr->active_pwrlevel];
 
-	kgsl_pwrctrl_buslevel_update(device, true);
-	if (test_bit(KGSL_PWRFLAGS_AXI_ON, &pwr->power_flags))
-		if (pwr->ebi1_clk)
-			clk_set_rate(pwr->ebi1_clk, pwrlevel->bus_freq);
+	/*
+	 * First the clock if it needs a higher voltage, first the bus if a lower
+	 * one is enough: see ocmem_limit.
+	 */
+	step = gfx3d_get_step(pwrlevel->gpu_freq);
+	more_voltage = step > gfx3d_get_step(pwr->pwrlevels[level].gpu_freq);
+	if (!more_voltage)
+		change_bus(device, pwrlevel);
 
 	if (test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags) ||
 		(device->state == KGSL_STATE_NAP)) {
@@ -205,13 +275,15 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 		 */
 
 		while (level != new_level) {
-			level += delta;
+			/* The power controller of MSM8974 takes care of that. */
+			level = step < 0 ? level + delta : new_level;
 
 			clk_set_rate(pwr->grp_clks[0],
 				pwr->pwrlevels[level].gpu_freq);
 		}
 	}
-
+	if (more_voltage)
+		change_bus(device, pwrlevel);
 
 	trace_kgsl_pwrlevel(device, pwr->active_pwrlevel, pwrlevel->gpu_freq);
 #ifdef CONFIG_CPU_FREQ_GOV_ELEMENTALX
@@ -447,6 +519,49 @@ static bool by_thermal_engine(void)
 	return !strcmp(current->group_leader->comm, "thermal-engine");
 }
 
+/**
+ * thermal_level() - find the level that the thermal daemon means
+ * @pwr: the GPU's power settings
+ * @clock: speed in Hz
+ *
+ * Its configuration knows the speeds of the device tree. The user may have
+ * changed them, but each level still gets about as warm as before.
+ *
+ * Return: number of the level, or -ERANGE
+ */
+static int thermal_level(struct kgsl_pwrctrl *pwr, unsigned int clock)
+{
+	int i;
+
+	for (i = pwr->num_pwrlevels - 1; i >= 0; i--)
+		if (abs(pwr->factory_freq[i] - clock) < 5000000)
+			return i;
+	return -ERANGE;
+}
+
+/**
+ * user_level() - find the level that a kernel manager means
+ * @pwr: the GPU's power settings
+ * @clock: speed in Hz
+ *
+ * It may have stored a limit at a time when the levels had other speeds.
+ *
+ * Return: number of the level with the closest speed, or -ERANGE if that can't
+ * be a speed in Hz
+ */
+static int user_level(struct kgsl_pwrctrl *pwr, unsigned int clock)
+{
+	int i, best = 0;
+
+	if (clock < 100000000 || clock > 1000000000)
+		return -ERANGE;
+	for (i = 1; i < pwr->num_pwrlevels - 1; i++)
+		if (abs((int)pwr->pwrlevels[i].gpu_freq - (int)clock) <
+			abs((int)pwr->pwrlevels[best].gpu_freq - (int)clock))
+			best = i;
+	return best;
+}
+
 static int kgsl_pwrctrl_max_gpuclk_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t count)
@@ -466,7 +581,8 @@ static int kgsl_pwrctrl_max_gpuclk_store(struct device *dev,
 		return ret;
 
 	kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
-	level = _get_nearest_pwrlevel(pwr, val);
+	level = by_thermal_engine() ? thermal_level(pwr, val) :
+			user_level(pwr, val);
 	if (level < 0)
 		goto done;
 
@@ -500,9 +616,9 @@ static int kgsl_pwrctrl_max_gpuclk_show(struct device *dev,
 	if (device == NULL)
 		return 0;
 	pwr = &device->pwrctrl;
-	return snprintf(buf, PAGE_SIZE, "%d\n",
-			pwr->pwrlevels[by_thermal_engine() ?
-			pwr->thermal_pwrlevel : pwr->max_pwrlevel].gpu_freq);
+	return snprintf(buf, PAGE_SIZE, "%d\n", by_thermal_engine() ?
+			pwr->factory_freq[pwr->thermal_pwrlevel] :
+			pwr->pwrlevels[pwr->max_pwrlevel].gpu_freq);
 }
 
 static int kgsl_pwrctrl_gpuclk_store(struct device *dev,
@@ -766,7 +882,8 @@ static int kgsl_pwrctrl_gpu_available_frequencies_show(
 	pwr = &device->pwrctrl;
 	for (index = 0; index < pwr->num_pwrlevels - 1; index++)
 		num_chars += snprintf(buf + num_chars, PAGE_SIZE, "%d ",
-		pwr->pwrlevels[index].gpu_freq);
+			by_thermal_engine() ? pwr->factory_freq[index] :
+			pwr->pwrlevels[index].gpu_freq);
 	buf[num_chars++] = '\n';
 	return num_chars;
 }
@@ -911,6 +1028,343 @@ static ssize_t kgsl_pwrctrl_bus_split_store(struct device *dev,
 	return count;
 }
 
+/* Not more speeds than this in the clock driver's table */
+#define MAX_SPEEDS 16
+
+/**
+ * struct speed_change - what the user wants to have changed
+ * @level: new speed of each level in Hz, 0 = unchanged
+ * @step: new voltage of each speed of the clock driver's table, enum
+ *	gfx3d_step, -1 = unchanged
+ */
+struct speed_change {
+	unsigned int level[KGSL_MAX_PWRLEVELS];
+	int step[MAX_SPEEDS];
+};
+
+/**
+ * change_speeds() - change the speeds of the levels and their voltages
+ * @device: the GPU, it may be working
+ * @c: the changes, already checked
+ *
+ * Return: 0 or an error of the clock driver
+ */
+static int change_speeds(struct kgsl_device *device,
+				const struct speed_change *c)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct devfreq *devfreq = device->pwrscale.devfreqptr;
+	struct gfx3d_info info;
+	bool on;
+	int i, ret = 0;
+
+	/* devfreq holds its lock when it calls kgsl. */
+	if (devfreq)
+		mutex_lock(&devfreq->lock);
+	kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
+
+	/*
+	 * The clock driver looks up the voltage when a speed gets set. So the GPU
+	 * goes to its slowest speed for the change, with little bandwidth, which
+	 * is fine with every voltage.
+	 */
+	on = test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags) ||
+		device->state == KGSL_STATE_NAP;
+	if (on) {
+		if (pwr->pcl && test_bit(KGSL_PWRFLAGS_AXI_ON,
+				&pwr->power_flags))
+			msm_bus_scale_client_update_request(pwr->pcl, 1);
+		clk_set_rate(pwr->grp_clks[0],
+			pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq);
+	}
+
+	for (i = 0; i < MAX_SPEEDS && !gfx3d_get_info(i, &info); i++)
+		if (c->step[i] >= 0 && !ret)
+			ret = gfx3d_set_step(info.rate, c->step[i]);
+	for (i = 0; i < pwr->num_pwrlevels - 1; i++)
+		if (c->level[i])
+			pwr->pwrlevels[i].gpu_freq = c->level[i];
+	update_bus_rows(pwr);
+	kgsl_pwrscale_update_speeds(device);
+
+	if (on) {
+		clk_set_rate(pwr->grp_clks[0], kgsl_pwrctrl_active_freq(pwr));
+		kgsl_pwrctrl_buslevel_update(device, true);
+	}
+	kgsl_mutex_unlock(&device->mutex, &device->mutex_owner);
+	if (devfreq)
+		mutex_unlock(&devfreq->lock);
+	return ret;
+}
+
+/**
+ * factory_voltages() - does a speed get less voltage than the factory gave it?
+ * @c: if not NULL, gets the changes that restore the factory's voltages
+ *
+ * Return: true if at least one speed gets less
+ */
+static bool factory_voltages(struct speed_change *c)
+{
+	struct gfx3d_info info;
+	bool less = false;
+	int i;
+
+	for (i = 0; i < MAX_SPEEDS && !gfx3d_get_info(i, &info); i++) {
+		if (info.step < info.factory)
+			less = true;
+		if (c)
+			c->step[i] = info.factory;
+	}
+	return less;
+}
+
+/**
+ * voltage_fallback_work() - restore the factory's voltages
+ * @work: in the GPU's power settings
+ */
+static void voltage_fallback_work(struct work_struct *work)
+{
+	struct kgsl_pwrctrl *pwr = container_of(work, struct kgsl_pwrctrl,
+							fallback_work);
+	struct kgsl_device *device = container_of(pwr, struct kgsl_device,
+							pwrctrl);
+	struct speed_change c;
+
+	memset(&c, 0, sizeof(c));
+	memset(c.step, -1, sizeof(c.step));
+	if (!factory_voltages(&c))
+		return;
+	change_speeds(device, &c);
+	pwr->voltage_fallback = true;
+	KGSL_PWR_ERR(device,
+		"the GPU hung with less voltage than the factory gives it, so it gets the factory's voltages again\n");
+}
+
+/**
+ * kgsl_pwrctrl_gpu_hung() - the GPU doesn't answer any more
+ * @device: the GPU
+ *
+ * That may be the fault of an app, or of a voltage that is too low for this
+ * chip. Nobody can tell, so the factory's voltages come back in both cases.
+ */
+void kgsl_pwrctrl_gpu_hung(struct kgsl_device *device)
+{
+	if (factory_voltages(NULL))
+		schedule_work(&device->pwrctrl.fallback_work);
+}
+
+/**
+ * next_number() - read a number from a list
+ * @list: the rest of the list, gets advanced
+ * @value: the number
+ *
+ * Return: 1, 0 at the end of the list, or -EINVAL if that isn't a number
+ */
+static int next_number(char **list, unsigned int *value)
+{
+	char *word;
+
+	while ((word = strsep(list, " \t\n,:")) != NULL)
+		if (*word)
+			return kstrtouint(word, 10, value) ? -EINVAL : 1;
+	return 0;
+}
+
+/**
+ * gpu_voltage_table_show() - list the speeds the GPU can run at
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: one line for each speed: MHz, the voltage it gets, the factory's one and
+ *	the lowest one that is possible, in mV
+ *
+ * Return: length of the text, or -ENODEV if this chip has no table
+ */
+static ssize_t gpu_voltage_table_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct gfx3d_info info;
+	ssize_t n = 0;
+	int i;
+
+	for (i = 0; i < MAX_SPEEDS && !gfx3d_get_info(i, &info); i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%lu %d %d %d\n",
+			info.rate / 1000000, gfx3d_step_mv(info.step),
+			gfx3d_step_mv(info.factory),
+			gfx3d_step_mv(info.lowest));
+	return n ? n : -ENODEV;
+}
+
+/**
+ * gpu_voltage_table_store() - choose the voltage for speeds
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: pairs of a speed in MHz and a voltage in mV, or "factory". There are
+ *	only three voltages; others are rounded up.
+ * @count: length of the text
+ *
+ * Return: @count, or an error if a speed or a voltage isn't possible. Then
+ * nothing is changed.
+ */
+static ssize_t gpu_voltage_table_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct kgsl_device *device = kgsl_device_from_dev(dev);
+	struct speed_change c;
+	struct gfx3d_info info;
+	unsigned int mhz, mv;
+	char *copy, *list;
+	int i, step, ret;
+
+	if (device == NULL)
+		return -ENODEV;
+	memset(&c, 0, sizeof(c));
+	memset(c.step, -1, sizeof(c.step));
+	ret = gfx3d_get_info(0, &info);
+	if (ret)
+		return ret;
+	if (sysfs_streq(buf, "factory")) {
+		factory_voltages(&c);
+		goto change;
+	}
+
+	copy = kstrndup(buf, count, GFP_KERNEL);
+	if (copy == NULL)
+		return -ENOMEM;
+	list = copy;
+	while ((ret = next_number(&list, &mhz)) > 0) {
+		ret = -EINVAL;
+		if (next_number(&list, &mv) <= 0)
+			break;
+		for (i = 0; i < MAX_SPEEDS && !gfx3d_get_info(i, &info); i++)
+			if (info.rate / 1000000 == mhz)
+				break;
+		if (i == MAX_SPEEDS || info.rate / 1000000 != mhz)
+			break;
+		for (step = GFX3D_LOW; step < GFX3D_HIGH; step++)
+			if (gfx3d_step_mv(step) >= mv)
+				break;
+		if (step < info.lowest)
+			break;
+		c.step[i] = step;
+	}
+	kfree(copy);
+	if (ret < 0)
+		return ret;
+change:
+	ret = change_speeds(device, &c);
+	if (ret)
+		return ret;
+	device->pwrctrl.voltage_fallback = false;
+	return count;
+}
+
+/**
+ * gpu_level_speeds_show() - list the speeds the GPU uses
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: one line for each level, the fastest one first: its speed and the
+ *	factory's one in MHz
+ *
+ * Return: length of the text
+ */
+static ssize_t gpu_level_speeds_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct kgsl_device *device = kgsl_device_from_dev(dev);
+	struct kgsl_pwrctrl *pwr;
+	ssize_t n = 0;
+	int i;
+
+	if (device == NULL)
+		return -ENODEV;
+	pwr = &device->pwrctrl;
+	for (i = 0; i < pwr->num_pwrlevels - 1; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%u %u\n",
+			pwr->pwrlevels[i].gpu_freq / 1000000,
+			pwr->factory_freq[i] / 1000000);
+	return n;
+}
+
+/**
+ * gpu_level_speeds_store() - choose the speeds the GPU uses
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: a speed in MHz for each level, the fastest one first, or "factory"
+ * @count: length of the text
+ *
+ * Return: @count, or an error if that isn't possible. Then nothing is changed.
+ */
+static ssize_t gpu_level_speeds_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct kgsl_device *device = kgsl_device_from_dev(dev);
+	struct kgsl_pwrctrl *pwr;
+	struct speed_change c;
+	struct gfx3d_info info;
+	unsigned int mhz;
+	char *copy, *list;
+	int i, n, ret;
+
+	if (device == NULL)
+		return -ENODEV;
+	pwr = &device->pwrctrl;
+	memset(&c, 0, sizeof(c));
+	memset(c.step, -1, sizeof(c.step));
+	ret = gfx3d_get_info(0, &info);
+	if (ret)
+		return ret;
+	if (sysfs_streq(buf, "factory")) {
+		memcpy(c.level, pwr->factory_freq, sizeof(c.level));
+		goto change;
+	}
+
+	copy = kstrndup(buf, count, GFP_KERNEL);
+	if (copy == NULL)
+		return -ENOMEM;
+	list = copy;
+	for (n = 0; (ret = next_number(&list, &mhz)) > 0; n++) {
+		ret = -EINVAL;
+		for (i = 0; i < MAX_SPEEDS && !gfx3d_get_info(i, &info); i++)
+			if (info.rate / 1000000 == mhz)
+				break;
+		if (i == MAX_SPEEDS || info.rate / 1000000 != mhz ||
+			n >= pwr->num_pwrlevels - 1 ||
+			(n && info.rate >= c.level[n - 1]))
+			break;
+		c.level[n] = info.rate;
+	}
+	kfree(copy);
+	if (ret == 0 && n != pwr->num_pwrlevels - 1)
+		ret = -EINVAL;
+	if (ret < 0)
+		return ret;
+change:
+	ret = change_speeds(device, &c);
+	return ret ? ret : count;
+}
+
+/**
+ * gpu_voltage_fallback_show() - did the GPU hang with less voltage?
+ * @dev: the GPU
+ * @attr: this file
+ * @buf: 1 if it hung and got the factory's voltages again since they were
+ *	chosen, otherwise 0
+ *
+ * Return: length of the text
+ */
+static ssize_t gpu_voltage_fallback_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct kgsl_device *device = kgsl_device_from_dev(dev);
+
+	if (device == NULL)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			device->pwrctrl.voltage_fallback);
+}
+
 DEVICE_ATTR(gpuclk, 0644, kgsl_pwrctrl_gpuclk_show, kgsl_pwrctrl_gpuclk_store);
 DEVICE_ATTR(gpufreq_mhz, 0444, kgsl_pwrctrl_gpufreq_mhz_show,
 	NULL);
@@ -963,6 +1417,15 @@ DEVICE_ATTR(force_rail_on, 0644,
 DEVICE_ATTR(bus_split, 0644,
 	kgsl_pwrctrl_bus_split_show,
 	kgsl_pwrctrl_bus_split_store);
+static DEVICE_ATTR(gpu_voltage_table, 0644,
+	gpu_voltage_table_show,
+	gpu_voltage_table_store);
+static DEVICE_ATTR(gpu_level_speeds, 0644,
+	gpu_level_speeds_show,
+	gpu_level_speeds_store);
+static DEVICE_ATTR(gpu_voltage_fallback, 0444,
+	gpu_voltage_fallback_show,
+	NULL);
 
 static const struct device_attribute *pwrctrl_attr_list[] = {
 	&dev_attr_gpuclk,
@@ -985,6 +1448,9 @@ static const struct device_attribute *pwrctrl_attr_list[] = {
 	&dev_attr_force_bus_on,
 	&dev_attr_force_rail_on,
 	&dev_attr_bus_split,
+	&dev_attr_gpu_voltage_table,
+	&dev_attr_gpu_level_speeds,
+	&dev_attr_gpu_voltage_fallback,
 	NULL
 };
 
@@ -1241,11 +1707,15 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		clk_round_rate(pwr->grp_clks[0],
 					   pdata->pwrlevel[i].
 					   gpu_freq) : 0;
+		pwr->factory_freq[i] = pwr->pwrlevels[i].gpu_freq;
 		pwr->pwrlevels[i].bus_freq =
 			pdata->pwrlevel[i].bus_freq;
 		pwr->pwrlevels[i].io_fraction =
 			pdata->pwrlevel[i].io_fraction;
 	}
+	pwr->bus_table = pdata->bus_scale_table;
+	update_bus_rows(pwr);
+	INIT_WORK(&pwr->fallback_work, voltage_fallback_work);
 	/* Do not set_rate for targets in sync with AXI */
 	if (pwr->pwrlevels[0].gpu_freq > 0)
 		clk_set_rate(pwr->grp_clks[0], pwr->
@@ -1344,6 +1814,8 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int i;
+
+	cancel_work_sync(&pwr->fallback_work);
 
 	KGSL_PWR_INFO(device, "close device %d\n", device->id);
 

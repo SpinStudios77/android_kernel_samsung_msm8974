@@ -1179,6 +1179,9 @@ static int dispatcher_do_fault(struct kgsl_device *device)
 	del_timer_sync(&dispatcher->timer);
 	del_timer_sync(&dispatcher->fault_timer);
 
+	/* Maybe the user gave the GPU too little voltage. */
+	kgsl_pwrctrl_gpu_hung(device);
+
 	kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
 
 	cmdbatch = dispatcher->cmdqueue[dispatcher->head];
