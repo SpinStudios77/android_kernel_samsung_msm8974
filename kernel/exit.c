@@ -909,6 +909,30 @@ static void check_stack_usage(void)
 static inline void check_stack_usage(void) {}
 #endif
 
+/**
+ * report_init_exit() - Say why init ends, before the panic that follows
+ * @code: Exit code; the lower seven bits are the signal that killed it
+ *
+ * The kernel can't go on without init. Without this, a log only tells that it is
+ * gone.
+ */
+static void report_init_exit(long code)
+{
+	struct pt_regs *regs = task_pt_regs(current);
+
+	printk(KERN_EMERG "init ends: code 0x%08lx, signal %ld\n",
+		code, code & 0x7f);
+#ifdef CONFIG_ARM
+	printk(KERN_EMERG "last fault: address 0x%08lx, status 0x%03lx, trap %lu\n",
+		current->thread.address, current->thread.error_code,
+		current->thread.trap_no);
+	print_vma_addr(KERN_EMERG "pc in ", regs->ARM_pc);
+	print_vma_addr(KERN_CONT ", lr in ", regs->ARM_lr);
+	printk(KERN_CONT "\n");
+#endif
+	show_regs(regs);
+}
+
 void do_exit(long code)
 {
 	struct task_struct *tsk = current;
@@ -920,8 +944,11 @@ void do_exit(long code)
 
 	if (unlikely(in_interrupt()))
 		panic("Aiee, killing interrupt handler!");
+	if (unlikely(tsk->pid == 1))
+		report_init_exit(code);
 	if (unlikely(!tsk->pid) || unlikely(tsk->pid==1))
-		panic("Attempted to kill the idle task! or init task");
+		panic("Attempted to kill the idle task! or init task, exitcode=0x%08lx",
+			code);
 
 	/*
 	 * If do_exit is called because this processes oopsed, it's possible
