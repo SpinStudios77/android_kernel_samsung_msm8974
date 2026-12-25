@@ -24,8 +24,8 @@
 	qcom,chipid = <0x03030001>;
 
 	qcom,initial-pwrlevel = <2>;
-	/* 600 MHz only if the user chooses it */
-	qcom,max-pwrlevel = <1>;
+	/* 600 MHz: if the GPU hangs with it, kgsl goes back to 550 MHz */
+	qcom,max-pwrlevel = <0>;
 
 	/* Updated bus bandwidth requirements */
 	qcom,msm-bus,vectors-KBps =

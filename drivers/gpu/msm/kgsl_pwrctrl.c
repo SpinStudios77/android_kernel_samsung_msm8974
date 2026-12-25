@@ -1119,8 +1119,41 @@ static bool factory_voltages(struct speed_change *c)
 	return less;
 }
 
+/* The fastest speed that the factory intended for the GPU of MSM8974 */
+#define FACTORY_MAX_SPEED 550000000
+
 /**
- * voltage_fallback_work() - restore the factory's voltages
+ * factory_max_level() - find the fastest level without overclocking
+ * @pwr: the GPU's power settings
+ *
+ * Return: number of the level
+ */
+static unsigned int factory_max_level(struct kgsl_pwrctrl *pwr)
+{
+	unsigned int i;
+
+	for (i = 0; i < pwr->num_pwrlevels - 2; i++)
+		if (pwr->pwrlevels[i].gpu_freq <= FACTORY_MAX_SPEED)
+			break;
+	return i;
+}
+
+/**
+ * may_overclock() - is the GPU allowed to be faster than the factory intended?
+ * @pwr: the GPU's power settings
+ *
+ * Return: true if so
+ */
+static bool may_overclock(struct kgsl_pwrctrl *pwr)
+{
+	struct gfx3d_info info;
+
+	return !gfx3d_get_info(0, &info) &&
+		pwr->max_pwrlevel < factory_max_level(pwr);
+}
+
+/**
+ * voltage_fallback_work() - restore the factory's voltages and fastest speed
  * @work: in the GPU's power settings
  */
 static void voltage_fallback_work(struct work_struct *work)
@@ -1133,24 +1166,32 @@ static void voltage_fallback_work(struct work_struct *work)
 
 	memset(&c, 0, sizeof(c));
 	memset(c.step, -1, sizeof(c.step));
-	if (!factory_voltages(&c))
-		return;
-	change_speeds(device, &c);
-	pwr->voltage_fallback = true;
-	KGSL_PWR_ERR(device,
-		"the GPU hung with less voltage than the factory gives it, so it gets the factory's voltages again\n");
+	if (factory_voltages(&c)) {
+		change_speeds(device, &c);
+		pwr->voltage_fallback = true;
+		KGSL_PWR_ERR(device,
+			"the GPU hung with less voltage than the factory gives it, so it gets the factory's voltages again\n");
+	}
+	if (may_overclock(pwr)) {
+		kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
+		set_user_max(device, factory_max_level(pwr));
+		kgsl_mutex_unlock(&device->mutex, &device->mutex_owner);
+		KGSL_PWR_ERR(device,
+			"the GPU hung, so it isn't overclocked any more\n");
+	}
 }
 
 /**
  * kgsl_pwrctrl_gpu_hung() - the GPU doesn't answer any more
  * @device: the GPU
  *
- * That may be the fault of an app, or of a voltage that is too low for this
- * chip. Nobody can tell, so the factory's voltages come back in both cases.
+ * That may be the fault of an app, or of a voltage that is too low or a speed
+ * that is too high for this chip. Nobody can tell, so the factory's voltages and
+ * its fastest speed come back in all cases.
  */
 void kgsl_pwrctrl_gpu_hung(struct kgsl_device *device)
 {
-	if (factory_voltages(NULL))
+	if (factory_voltages(NULL) || may_overclock(&device->pwrctrl))
 		schedule_work(&device->pwrctrl.fallback_work);
 }
 
