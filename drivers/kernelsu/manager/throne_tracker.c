@@ -345,7 +345,7 @@ skip_retry:
 		if (ksu_is_manager_appid_valid()) {
 			pr_info("manager is uninstalled, invalidate it!\n");
 			ksu_invalidate_manager_uid();
-			goto prune;
+			/* another one may be there already: go on and look for it */
 		}
 		pr_info("Searching manager...\n");
 		search_manager("/data/app", 2, &uid_list);
