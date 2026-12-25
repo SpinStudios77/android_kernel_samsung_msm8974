@@ -9,6 +9,7 @@
  * published by the Free Software Foundation.
  */
 #include <linux/fs.h>
+#include <linux/blkdev.h>
 #include <linux/namei.h>
 #include <linux/f2fs_fs.h>
 #include "f2fs.h"
@@ -809,6 +810,22 @@ bool f2fs_empty_dir(struct inode *dir)
 	return true;
 }
 
+/**
+ * f2fs_fill_dentries() - pass the names of one directory block to the reader
+ * @file: open directory, its position is moved
+ * @dirent: buffer of the reader
+ * @filldir: takes one name, returns nonzero when the buffer is full
+ * @d: directory block
+ * @n: number of the block in the directory
+ * @bit_pos: first entry of the block to look at
+ * @fstr: buffer for names of encrypted directories
+ *
+ * Who reads a directory mostly looks at the files next or deletes them. Each
+ * inode has its own block, so start reading all of them together instead of
+ * waiting for the flash once per file.
+ *
+ * Return: 0 at the end of the block, 1 if the buffer is full, or an error
+ */
 int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 		struct f2fs_dentry_ptr *d, unsigned int n, unsigned int bit_pos,
 		struct fscrypt_str *fstr)
@@ -817,7 +834,14 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 	unsigned char d_type;
 	struct f2fs_dir_entry *de = NULL;
 	struct fscrypt_str de_name = FSTR_INIT(NULL, 0);
+	struct f2fs_sb_info *sbi = F2FS_I_SB(d->inode);
+	struct blk_plug plug;
+	bool readdir_ra = sbi->readdir_ra == 1;
+	int err = 0;
 	int over;
+
+	if (readdir_ra)
+		blk_start_plug(&plug);
 
 	while (bit_pos < d->max) {
 		d_type = DT_UNKNOWN;
@@ -839,13 +863,12 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 
 		if (f2fs_encrypted_inode(d->inode)) {
 			int save_len = fstr->len;
-			int err;
 
 			err = fscrypt_fname_disk_to_usr(d->inode,
 						(u32)de->hash_code, 0,
 						&de_name, fstr);
 			if (err)
-				return err;
+				goto out;
 
 			de_name = *fstr;
 			fstr->len = save_len;
@@ -856,12 +879,19 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 					le32_to_cpu(de->ino), d_type);
 		if (over) {
 			file->f_pos += bit_pos - start_bit_pos;
-			return 1;
+			err = 1;
+			goto out;
 		}
+
+		if (readdir_ra)
+			ra_node_page(sbi, le32_to_cpu(de->ino));
 
 		bit_pos += GET_DENTRY_SLOTS(le16_to_cpu(de->name_len));
 	}
-	return 0;
+out:
+	if (readdir_ra)
+		blk_finish_plug(&plug);
+	return err;
 }
 
 static int f2fs_readdir(struct file *file, void *dirent, filldir_t filldir)

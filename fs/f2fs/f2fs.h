@@ -1028,6 +1028,7 @@ struct f2fs_sb_info {
 	wait_queue_head_t cp_wait;
 	unsigned long last_time[MAX_TIME];	/* to store time in jiffies */
 	long interval_time[MAX_TIME];		/* to store thresholds */
+	int readdir_ra;				/* readahead inode in readdir */
 
 	struct inode_management im[MAX_INO_ENTRY];      /* manage inode cache */
 

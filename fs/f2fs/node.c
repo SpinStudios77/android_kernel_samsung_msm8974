@@ -1213,8 +1213,10 @@ static int read_node_page(struct page *page, int op_flags)
 	return f2fs_submit_page_bio(&fio);
 }
 
-/*
- * Readahead a node page
+/**
+ * ra_node_page() - start reading a node page without waiting for it
+ * @sbi: file system
+ * @nid: number of the node; one from a damaged directory may be out of range
  */
 void ra_node_page(struct f2fs_sb_info *sbi, nid_t nid)
 {
@@ -1223,7 +1225,8 @@ void ra_node_page(struct f2fs_sb_info *sbi, nid_t nid)
 
 	if (!nid)
 		return;
-	f2fs_bug_on(sbi, check_nid_range(sbi, nid));
+	if (check_nid_range(sbi, nid))
+		return;
 
 	rcu_read_lock();
 	apage = radix_tree_lookup(&NODE_MAPPING(sbi)->page_tree, nid);
