@@ -145,7 +145,8 @@ struct row_queue {
  *			triger idling (msec)
  * @hr_timer:	idling timer
  * @idle_work:	the work to be scheduled when idling timer expires
- * @idling_queue_idx:	index of the queues we're idling on
+ * @idling_queue_idx:	index of the queues we're idling on, ROWQ_MAX_PRIO if
+ *			we aren't idling; protected by the queue lock
  *
  */
 struct idling_data {
@@ -247,6 +248,41 @@ static inline void __maybe_unused row_dump_queues_stat(struct row_data *rd)
 }
 
 /******************** Static helper functions ***********************/
+
+/**
+ * row_is_idling() - Are we waiting for more READ requests?
+ * @rd:		pointer to struct row_data
+ *
+ * Don't ask hrtimer_active() instead: it is still true while the timer
+ * function is already running on another CPU and has decided that there is
+ * nothing to do. A request that comes in at that moment would wait for a
+ * wake-up that never comes. The queue lock must be held.
+ *
+ * Return: true while idling, false otherwise
+ */
+static inline bool row_is_idling(struct row_data *rd)
+{
+	return rd->rd_idle_data.idling_queue_idx != ROWQ_MAX_PRIO;
+}
+
+/**
+ * row_stop_idling() - Stop waiting for more READ requests
+ * @rd:		pointer to struct row_data
+ *
+ * If the timer function is just starting on another CPU it can't be canceled.
+ * It then waits for the queue lock and finds out that nobody is idling any
+ * more. The queue lock must be held.
+ */
+static void row_stop_idling(struct row_data *rd)
+{
+	hrtimer_try_to_cancel(&rd->rd_idle_data.hr_timer);
+	rd->rd_idle_data.idling_queue_idx = ROWQ_MAX_PRIO;
+}
+
+/**
+ * kick_queue() - Dispatch the requests that came in while we were idling
+ * @work:	idle_work of struct idling_data
+ */
 static void kick_queue(struct work_struct *work)
 {
 	struct idling_data *read_data =
@@ -258,12 +294,25 @@ static void kick_queue(struct work_struct *work)
 }
 
 
+/**
+ * row_idle_hrtimer_fn() - The time for idling is over
+ * @hr_timer:	hr_timer of struct idling_data
+ *
+ * Return: HRTIMER_NORESTART
+ */
 static enum hrtimer_restart row_idle_hrtimer_fn(struct hrtimer *hr_timer)
 {
 	struct idling_data *read_data =
 		container_of(hr_timer, struct idling_data, hr_timer);
 	struct row_data *rd =
 		container_of(read_data, struct row_data, rd_idle_data);
+	struct request_queue *q = rd->dispatch_queue;
+	unsigned long flags;
+
+	spin_lock_irqsave(q->queue_lock, flags);
+	/* Idling was stopped while we were waiting for the lock */
+	if (!row_is_idling(rd))
+		goto out;
 
 	row_log_rowq(rd, rd->rd_idle_data.idling_queue_idx,
 			 "Performing delayed work");
@@ -273,10 +322,11 @@ static enum hrtimer_restart row_idle_hrtimer_fn(struct hrtimer *hr_timer)
 	rd->rd_idle_data.idling_queue_idx = ROWQ_MAX_PRIO;
 
 	if (!rd->nr_reqs[READ] && !rd->nr_reqs[WRITE])
-		row_log(rd->dispatch_queue, "No requests in scheduler");
+		row_log(q, "No requests in scheduler");
 	else
-		kblockd_schedule_work(rd->dispatch_queue,
-			&read_data->idle_work);
+		kblockd_schedule_work(q, &read_data->idle_work);
+out:
+	spin_unlock_irqrestore(q->queue_lock, flags);
 	return HRTIMER_NORESTART;
 }
 
@@ -344,16 +394,11 @@ static void row_add_request(struct request_queue *q,
 	}
 
 	if (row_queues_def[rqueue->prio].idling_enabled) {
-		if (rd->rd_idle_data.idling_queue_idx == rqueue->prio &&
-		    hrtimer_active(&rd->rd_idle_data.hr_timer)) {
-			if (hrtimer_try_to_cancel(
-				&rd->rd_idle_data.hr_timer) >= 0) {
-				row_log_rowq(rd, rqueue->prio,
-				    "Canceled delayed work on %d",
-				    rd->rd_idle_data.idling_queue_idx);
-				rd->rd_idle_data.idling_queue_idx =
-					ROWQ_MAX_PRIO;
-			}
+		if (rd->rd_idle_data.idling_queue_idx == rqueue->prio) {
+			row_log_rowq(rd, rqueue->prio,
+			    "Canceled delayed work on %d",
+			    rd->rd_idle_data.idling_queue_idx);
+			row_stop_idling(rd);
 		}
 		diff_ms = ktime_to_ms(ktime_sub(ktime_get(),
 				rqueue->idle_data.last_insert_time));
@@ -578,15 +623,11 @@ static int row_get_ioprio_class_to_serve(struct row_data *rd, int force)
 	/* First, go over the high priority queues */
 	for (i = 0; i < ROWQ_REG_PRIO_IDX; i++) {
 		if (!list_empty(&rd->row_queues[i].fifo)) {
-			if (hrtimer_active(&rd->rd_idle_data.hr_timer)) {
-				if (hrtimer_try_to_cancel(
-					&rd->rd_idle_data.hr_timer) >= 0) {
-					row_log(rd->dispatch_queue,
+			if (row_is_idling(rd)) {
+				row_log(rd->dispatch_queue,
 					"Canceling delayed work on %d. RT pending",
-					     rd->rd_idle_data.idling_queue_idx);
-					rd->rd_idle_data.idling_queue_idx =
-						ROWQ_MAX_PRIO;
-				}
+					rd->rd_idle_data.idling_queue_idx);
+				row_stop_idling(rd);
 			}
 
 			if (row_regular_req_pending(rd) &&
@@ -608,7 +649,7 @@ static int row_get_ioprio_class_to_serve(struct row_data *rd, int force)
 	 * At the moment idling is implemented only for READ queues.
 	 * If enabled on WRITE, this needs updating
 	 */
-	if (hrtimer_active(&rd->rd_idle_data.hr_timer)) {
+	if (row_is_idling(rd)) {
 		row_log(rd->dispatch_queue, "Delayed work pending. Exiting");
 		goto done;
 	}
@@ -721,13 +762,11 @@ static int row_dispatch_requests(struct request_queue *q, int force)
 	struct row_data *rd = (struct row_data *)q->elevator->elevator_data;
 	int ret = 0, currq, ioprio_class_to_serve, start_idx, end_idx;
 
-	if (force && hrtimer_active(&rd->rd_idle_data.hr_timer)) {
-		if (hrtimer_try_to_cancel(&rd->rd_idle_data.hr_timer) >= 0) {
-			row_log(rd->dispatch_queue,
-				"Canceled delayed work on %d - forced dispatch",
-				rd->rd_idle_data.idling_queue_idx);
-			rd->rd_idle_data.idling_queue_idx = ROWQ_MAX_PRIO;
-		}
+	if (force && row_is_idling(rd)) {
+		row_log(rd->dispatch_queue,
+			"Canceled delayed work on %d - forced dispatch",
+			rd->rd_idle_data.idling_queue_idx);
+		row_stop_idling(rd);
 	}
 
 	if (rd->pending_urgent_rq) {
@@ -839,9 +878,10 @@ static void row_exit_queue(struct elevator_queue *e)
 
 	for (i = 0; i < ROWQ_MAX_PRIO; i++)
 		BUG_ON(!list_empty(&rd->row_queues[i].fifo));
-	if (hrtimer_cancel(&rd->rd_idle_data.hr_timer))
-		pr_err("%s(): idle timer was active!", __func__);
-	rd->rd_idle_data.idling_queue_idx = ROWQ_MAX_PRIO;
+	/* Nobody uses this scheduler any more, only the timer may still run */
+	hrtimer_cancel(&rd->rd_idle_data.hr_timer);
+	/* The work is a part of rd: it must have ended before rd goes away */
+	cancel_work_sync(&rd->rd_idle_data.idle_work);
 	kfree(rd);
 }
 
