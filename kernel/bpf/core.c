@@ -1119,12 +1119,22 @@ out:
 	LDST(DW, u64)
 #undef LDST
 	STX_XADD_W: /* lock xadd *(u32 *)(dst_reg + off16) += src_reg */
-		atomic_add((u32) SRC, (atomic_t *)(unsigned long)
-			   (DST + insn->off));
+		if (IMM & BPF_FETCH) /* src_reg = the value from before */
+			SRC = (u32) atomic_add_return((u32) SRC,
+				(atomic_t *)(unsigned long)
+				(DST + insn->off)) - (u32) SRC;
+		else
+			atomic_add((u32) SRC, (atomic_t *)(unsigned long)
+				   (DST + insn->off));
 		CONT;
 	STX_XADD_DW: /* lock xadd *(u64 *)(dst_reg + off16) += src_reg */
-		atomic64_add((u64) SRC, (atomic64_t *)(unsigned long)
-			     (DST + insn->off));
+		if (IMM & BPF_FETCH)
+			SRC = (u64) atomic64_add_return((u64) SRC,
+				(atomic64_t *)(unsigned long)
+				(DST + insn->off)) - (u64) SRC;
+		else
+			atomic64_add((u64) SRC, (atomic64_t *)(unsigned long)
+				     (DST + insn->off));
 		CONT;
 	LD_ABS_W: /* BPF_R0 = ntohl(*(u32 *) (skb->data + imm32)) */
 		off = IMM;
