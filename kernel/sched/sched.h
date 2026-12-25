@@ -995,6 +995,7 @@ static inline void inc_nr_running(struct rq *rq)
 	nr_stats->ave_nr_running = do_avg_nr_running(rq);
 	nr_stats->nr_last_stamp = rq->clock_task;
 	rq->nr_running++;
+	write_seqcount_end(&nr_stats->ave_seqcnt);
 }
 
 static inline void dec_nr_running(struct rq *rq)
