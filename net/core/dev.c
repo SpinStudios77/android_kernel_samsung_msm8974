@@ -4415,9 +4415,9 @@ static int __net_init dev_proc_net_init(struct net *net)
 	if (!proc_net_fops_create(net, "dev", S_IRUGO, &dev_seq_fops))
 		goto out;
 	if (!proc_net_fops_create(net, "packet_data", S_IRUGO, &dev_seq1_fops))
-		goto out;
-	if (!proc_net_fops_create(net, "softnet_stat", S_IRUGO, &softnet_seq_fops))
 		goto out_dev;
+	if (!proc_net_fops_create(net, "softnet_stat", S_IRUGO, &softnet_seq_fops))
+		goto out_packet_data;
 	if (!proc_net_fops_create(net, "ptype", S_IRUGO, &ptype_seq_fops))
 		goto out_softnet;
 
@@ -4430,6 +4430,8 @@ out_ptype:
 	proc_net_remove(net, "ptype");
 out_softnet:
 	proc_net_remove(net, "softnet_stat");
+out_packet_data:
+	proc_net_remove(net, "packet_data");
 out_dev:
 	proc_net_remove(net, "dev");
 	goto out;
@@ -4441,6 +4443,7 @@ static void __net_exit dev_proc_net_exit(struct net *net)
 
 	proc_net_remove(net, "ptype");
 	proc_net_remove(net, "softnet_stat");
+	proc_net_remove(net, "packet_data");
 	proc_net_remove(net, "dev");
 }
 
