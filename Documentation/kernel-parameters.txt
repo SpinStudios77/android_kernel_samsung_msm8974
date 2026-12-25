@@ -1556,6 +1556,14 @@ bytes respectively. Such letter suffixes can also be entirely omitted.
 
 	mga=		[HW,DRM]
 
+	mhash_entries=	[KNL]
+			Set number of hash buckets for finding a mount by its
+			parent and the covered directory
+
+	mphash_entries=	[KNL]
+			Set number of hash buckets for finding all mounts on
+			one directory
+
 	min_addr=nn[KMG]	[KNL,BOOT,ia64] All physical memory below this
 			physical address is ignored.
 
