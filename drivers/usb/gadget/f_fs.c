@@ -825,18 +825,20 @@ static void ffs_user_copy_worker(struct work_struct *work)
  						   work);
  	int ret = io_data->req->status ? io_data->req->status :
  					 io_data->req->actual;
- 	if (io_data->read && ret > 0) {
+ 	if (io_data->read && ret > 0 && ret > io_data->len) {
+		ret = -EOVERFLOW;
+	} else if (io_data->read && ret > 0) {
  		int i;
- 		size_t pos = 0;
+ 		size_t pos = 0, n;
  		use_mm(io_data->mm);
- 		for (i = 0; i < io_data->nr_segs; i++) {
+ 		for (i = 0; i < io_data->nr_segs && pos < ret; i++) {
+			n = min_t(size_t, io_data->iovec[i].iov_len, ret - pos);
  			if (unlikely(copy_to_user(io_data->iovec[i].iov_base,
- 						 &io_data->buf[pos],
- 						 io_data->iovec[i].iov_len))) {
+ 						 &io_data->buf[pos], n))) {
  				ret = -EFAULT;
  				break;
  			}
- 			pos += io_data->iovec[i].iov_len;
+ 			pos += n;
  		}
  		unuse_mm(io_data->mm);
  	}
@@ -863,6 +865,10 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 	char *data = NULL;
 	ssize_t ret;
 	int halt;
+	/*
+	 * The controller needs room for whole packets when it receives data,
+	 * also if user space asks for less, as adbd does for each header.
+	 */
 	int buffer_len = !io_data->read ? io_data->len : round_up(io_data->len, 1024);
 
 //	pr_debug("%s: len %d, buffer_len %d, read %d\n", __func__, len, buffer_len, read);
@@ -976,7 +982,7 @@ first_try:
 				goto error_lock;
 			}
  			req->buf      = data;
- 			req->length   = io_data->len;
+ 			req->length   = buffer_len;
 
 			io_data->buf = data;
  			io_data->ep = ep->ep;
@@ -997,7 +1003,7 @@ first_try:
 			DECLARE_COMPLETION_ONSTACK(done);
  			req = ep->req;
  			req->buf      = data;
- 			req->length   = io_data->len;
+ 			req->length   = buffer_len;
  			req->context  = &done;
  			req->complete = ffs_epfile_io_complete;
  			ret = usb_ep_queue(ep->ep, req, GFP_ATOMIC);
@@ -1021,11 +1027,13 @@ first_try:
  					ret = -ENODEV;
  				spin_unlock_irq(&epfile->ffs->eps_lock);
 
- 				if (io_data->read && ret > 0 &&
- 				    unlikely(copy_to_user(io_data->buf, data,
- 							  min_t(size_t, ret,
- 							  io_data->len))))
- 						ret = -EFAULT;
+ 				if (io_data->read && ret > 0) {
+					if (ret > io_data->len)
+						ret = -EOVERFLOW;
+					else if (unlikely(copy_to_user(
+							io_data->buf, data, ret)))
+						ret = -EFAULT;
+				}
 			}
 		kfree(data);
 		}
