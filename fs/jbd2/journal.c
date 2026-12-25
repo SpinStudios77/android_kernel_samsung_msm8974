@@ -1603,6 +1603,12 @@ int jbd2_journal_load(journal_t *journal)
 		return -EIO;
 	}
 
+	/*
+	 * clear JBD2_ABORT flag initialized in journal_init_common
+	 * here to update log tail information with the newest seq.
+	 */
+	journal->j_flags &= ~JBD2_ABORT;
+
 	/* OK, we've finished with the dynamic journal bits:
 	 * reinitialise the dynamic contents of the superblock in memory
 	 * and reset them on disk. */
@@ -1677,11 +1683,6 @@ int jbd2_journal_destroy(journal_t *journal)
 			err = -EIO;
 		brelse(journal->j_sb_buffer);
 	}
-	/*
-	 * clear JBD2_ABORT flag initialized in journal_init_common
-	 * here to update log tail information with the newest seq.
-	 */
-	journal->j_flags &= ~JBD2_ABORT;
 
 	if (journal->j_proc_entry)
 		jbd2_stats_proc_exit(journal);
