@@ -64,6 +64,7 @@ static inline void clk_debug_print_hw(struct clk *clk, struct seq_file *f) {}
  * @num_regulators: size of regulator array. Standard regulator APIs will be
 			used if this field > 0.
  * @set_vdd: function to call when applying a new voltage setting.
+ * @level_change: called before each change to another level, may be NULL
  * @vdd_uv: sorted 2D array of legal voltage settings. Indexed by level, then
 		regulator.
  * @vdd_ua: sorted 2D array of legal cureent settings. Indexed by level, then
@@ -78,6 +79,7 @@ struct clk_vdd_class {
 	struct regulator **regulator;
 	int num_regulators;
 	int (*set_vdd)(struct clk_vdd_class *v_class, int level);
+	void (*level_change)(struct clk_vdd_class *v_class, int level);
 	int *vdd_uv;
 	int *vdd_ua;
 	int *level_votes;

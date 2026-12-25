@@ -19,6 +19,7 @@
 #include <linux/io.h>
 #include <linux/clk.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regulator/krait-regulator.h>
 #include <linux/of.h>
 #include <linux/cpumask.h>
 
@@ -620,6 +621,26 @@ module_param(pvs_config_ver, uint, S_IRUGO);
 
 extern bool is_used_by_scaling(unsigned int freq);
 
+/* The voltages of the CPU frequencies before anybody changed them */
+static int *stock_uv;
+
+/**
+ * krait_level_change() - Tell the regulator the factory voltage of a CPU
+ * @vdd: Voltage class of the CPU
+ * @level: Row of the voltage table that will be used from now on
+ *
+ * The regulator only gets the voltage from the table that the user can change,
+ * and not even this if it is the same as the one before.
+ */
+static void krait_level_change(struct clk_vdd_class *vdd, int level)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		if (cpu_clk[cpu]->vdd_class == vdd)
+			krait_regulator_set_stock(cpu, stock_uv[level]);
+}
+
 ssize_t show_UV_mV_table(struct cpufreq_policy *policy, char *buf)
 {
 	int i, freq, len = 0;
@@ -813,6 +834,15 @@ static int clock_krait_8974_driver_probe(struct platform_device *pdev)
 	}
 
 	krait_update_uv(uv, rows, pvs ? 25000 : 0);
+
+#ifdef CONFIG_CPU_VOLTAGE_TABLE
+	stock_uv = devm_kzalloc(dev, rows * sizeof(*uv), GFP_KERNEL);
+	if (!stock_uv)
+		return -ENOMEM;
+	memcpy(stock_uv, uv, rows * sizeof(*uv));
+	for_each_possible_cpu(cpu)
+		cpu_clk[cpu]->vdd_class->level_change = krait_level_change;
+#endif
 
 	if (clk_init_vdd_class(dev, &krait0_clk.c, rows, freq, uv, ua))
 		return -ENOMEM;

@@ -27,6 +27,7 @@
 #ifdef CONFIG_ARCH_MSM8974
 int __init krait_power_init(void);
 void secondary_cpu_hs_init(void *base_ptr, int cpu);
+void krait_regulator_set_stock(int cpu, int uV);
 #else
 static inline int __init krait_power_init(void)
 {

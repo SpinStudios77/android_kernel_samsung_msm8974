@@ -213,6 +213,7 @@ struct krait_power_vreg {
 	const char			*name;
 	struct pmic_gang_vreg		*pvreg;
 	int				uV;
+	int				stock_uV;
 	int				load;
 	enum krait_supply_mode		mode;
 	void __iomem			*reg_base;
@@ -240,6 +241,24 @@ module_param_named(
 	use_phase_scaling_efuse, use_efuse_phase_scaling_factor, int,
 	S_IRUSR | S_IWUSR
 );
+
+/**
+ * krait_ldo_ref() - Voltage that decides about the LDO of a core
+ * @kvreg: The core
+ *
+ * The LDO gives a core ldo_delta_uV less than its frequency gets from the PMIC,
+ * as its voltage drops less under load. There is much less room for a lower
+ * voltage then: a core at 1.27 GHz manages with 730 mV from the PMIC, but needs
+ * an LDO at 755 mV. So if the user has lowered the voltage of a frequency, the
+ * LDO stays at what the factory has chosen for it, and it also depends on the
+ * voltage of the factory whether a frequency may use the LDO at all.
+ *
+ * Return: the voltage of the factory in uV, or the one in use if it is higher
+ */
+static int krait_ldo_ref(struct krait_power_vreg *kvreg)
+{
+	return max(kvreg->stock_uV, kvreg->uV);
+}
 
 static int is_between(int left, int right, int value)
 {
@@ -382,10 +401,12 @@ static int get_coeff_total(struct krait_power_vreg *from)
 
 		if (kvreg->mode == LDO_MODE) {
 			kvreg->coeff1 =
-				get_coeff1(kvreg->uV - kvreg->ldo_delta_uV,
+				get_coeff1(krait_ldo_ref(kvreg)
+							- kvreg->ldo_delta_uV,
 							kvreg->uV, kvreg->load);
 			kvreg->coeff2 =
-				get_coeff2(kvreg->uV - kvreg->ldo_delta_uV,
+				get_coeff2(krait_ldo_ref(kvreg)
+							- kvreg->ldo_delta_uV,
 							phase_scaling_factor);
 		} else {
 			kvreg->coeff1 =
@@ -694,7 +715,7 @@ static void __switch_to_using_ldo(void *info)
 	if (kvreg->mode == LDO_MODE)
 		__switch_to_using_bhs(kvreg);
 
-	set_krait_ldo_uv(kvreg, kvreg->uV - kvreg->ldo_delta_uV);
+	set_krait_ldo_uv(kvreg, krait_ldo_ref(kvreg) - kvreg->ldo_delta_uV);
 	if (version > KPSS_VERSION_2P0) {
 		krait_masked_write(kvreg, APC_PWR_GATE_MODE,
 			PWR_GATE_SWITCH_MODE_MASK,
@@ -735,7 +756,7 @@ static void __switch_to_using_ldo(void *info)
 
 static int switch_to_using_ldo(struct krait_power_vreg *kvreg)
 {
-	int uV = kvreg->uV - kvreg->ldo_delta_uV;
+	int uV = krait_ldo_ref(kvreg) - kvreg->ldo_delta_uV;
 	int ldo_uV = DIV_ROUND_UP(uV, KRAIT_LDO_STEP) * KRAIT_LDO_STEP;
 
 	if (kvreg->mode == LDO_MODE && get_krait_ldo_uv(kvreg) == ldo_uV)
@@ -805,6 +826,7 @@ static int set_pmic_gang_voltage(struct pmic_gang_vreg *pvreg, int uV)
 
 static int configure_ldo_or_hs_one(struct krait_power_vreg *kvreg, int vmax)
 {
+	int ref = krait_ldo_ref(kvreg);
 	int rc;
 
 	if (!kvreg->reg_en)
@@ -818,9 +840,8 @@ static int configure_ldo_or_hs_one(struct krait_power_vreg *kvreg, int vmax)
 		 */
 		return 0;
 
-	if (kvreg->uV <= kvreg->ldo_threshold_uV
-		&& kvreg->uV - kvreg->ldo_delta_uV + kvreg->headroom_uV
-			<= vmax) {
+	if (ref <= kvreg->ldo_threshold_uV
+		&& ref - kvreg->ldo_delta_uV + kvreg->headroom_uV <= vmax) {
 		rc = switch_to_using_ldo(kvreg);
 		if (rc < 0) {
 			pr_err("could not switch %s to ldo rc = %d\n",
@@ -852,6 +873,37 @@ static int configure_ldo_or_hs_all(struct krait_power_vreg *from, int vmax)
 		}
 	}
 	return rc;
+}
+
+/**
+ * krait_regulator_set_stock() - Factory voltage of the next frequency of a core
+ * @cpu: The core
+ * @uV: What the voltage table of the factory says for this frequency
+ *
+ * Has to be called before the core gets faster and after it got slower, like a
+ * change of the voltage. See krait_ldo_ref() for what it is good for. If nobody
+ * calls it, the voltage in use decides about the LDO.
+ */
+void krait_regulator_set_stock(int cpu, int uV)
+{
+	struct krait_power_vreg *kvreg = per_cpu(krait_vregs, cpu);
+	struct pmic_gang_vreg *pvreg;
+	bool more;
+
+	if (!kvreg)
+		return;
+
+	pvreg = kvreg->pvreg;
+	mutex_lock(&pvreg->krait_power_vregs_lock);
+	more = uV > kvreg->stock_uV;
+	kvreg->stock_uV = uV;
+	/*
+	 * Going up, the LDO must follow at once: if the new frequency has the
+	 * same voltage as the old one, no request for a voltage will come.
+	 */
+	if (more && configure_ldo_or_hs_one(kvreg, pvreg->pmic_vmax_uV) < 0)
+		pr_err("%s: LDO not updated\n", kvreg->name);
+	mutex_unlock(&pvreg->krait_power_vregs_lock);
 }
 
 #define SLEW_RATE 2395

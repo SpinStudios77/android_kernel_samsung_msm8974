@@ -81,6 +81,9 @@ static int update_vdd(struct clk_vdd_class *vdd_class)
 	if (level == cur_lvl)
 		return 0;
 
+	if (vdd_class->level_change)
+		vdd_class->level_change(vdd_class, level);
+
 	max_lvl = max_lvl * n_reg;
 	new_base = level * n_reg;
 	for (i = 0; i < vdd_class->num_regulators; i++) {
