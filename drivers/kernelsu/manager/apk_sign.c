@@ -102,7 +102,7 @@ static bool check_block(struct file *fp, u32 *size4, loff_t *pos, u32 *offset,
 	if (*size4 == expected_size) {
 		*offset += *size4;
 
-#define CERT_MAX_LENGTH 1024
+#define CERT_MAX_LENGTH 2048
 		char *cert __attribute__((__cleanup__(ksu_kfree_byref))) = kzalloc(CERT_MAX_LENGTH, GFP_KERNEL);
 		if (!cert)
 			return false;
@@ -469,11 +469,15 @@ not_kthread:
 #endif
 
 	/*
-	 * The first one is a single app, v3.2.4-55: the last manager for 32-bit
-	 * phones. It is signed with the "dummy.keystore" that was public in its
-	 * repository, so the certificate proves nothing.
+	 * The first one is our own app "Access", known by its certificate: the
+	 * key is private, so later versions of it are accepted as well.
+	 *
+	 * The second one is a single app, v3.2.4-55: the manager for 32-bit
+	 * phones before it. It is signed with the "dummy.keystore" that was public
+	 * in its repository, so the certificate proves nothing.
 	 */
-	return (check_v2_signature(path, true, 1513, "ecf260411069f629b12d2d0e8f5b53a4be90985f58a4d89257ae6881325edec0")
+	return (check_v2_signature(path, false, 0x4cb, "8d3af545795d5f0827c7e5004242d8ca088459a44183ddfae1eb35ab97629626")
+	|| check_v2_signature(path, true, 1513, "ecf260411069f629b12d2d0e8f5b53a4be90985f58a4d89257ae6881325edec0")
 	|| check_v2_signature(path, false, EXPECTED_SIZE, EXPECTED_HASH)  // kernelsu official
 	|| check_v2_signature(path, false, 0x375, "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588")  // KOWX712/KernelSU
 //	|| check_v2_signature(path, false, 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7")  // rifsxd/KernelSU-Next, temp remove, reason: old selinux domain
