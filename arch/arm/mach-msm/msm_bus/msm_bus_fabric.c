@@ -358,6 +358,27 @@ skip_set_clks:
 	return status;
 }
 
+/**
+ * msm_bus_fabric_writes_qos() - Does a new bandwidth change QoS registers?
+ * @fabric: Bus the master is connected to
+ * @info: The master
+ *
+ * The bandwidth of a master is written to QoS registers of the bus only if the
+ * processor manages this master and if it has QoS ports. All others are only
+ * reported to the RPM. This has to match msm_bus_noc_update_bw() and
+ * msm_bus_bimc_update_bw().
+ *
+ * Return: true if registers will be written, so that the bus needs its clocks.
+ */
+static bool msm_bus_fabric_writes_qos(struct msm_bus_fabric *fabric,
+	struct msm_bus_inode_info *info)
+{
+	struct msm_bus_node_info *node = info->node_info;
+
+	return fabric->pdata->qos_freq && node->num_mports && node->qport &&
+		node->hw_sel != MSM_BUS_RPM;
+}
+
 void msm_bus_fabric_update_bw(struct msm_bus_fabric_device *fabdev,
 	struct msm_bus_inode_info *hop, struct msm_bus_inode_info *info,
 	int64_t add_bw, int *master_tiers, int ctx)
@@ -376,6 +397,16 @@ void msm_bus_fabric_update_bw(struct msm_bus_fabric_device *fabdev,
 	if (!add_bw) {
 		MSM_BUS_DBG("No bandwidth delta. Skipping commit\n");
 		return;
+	}
+
+	/*
+	 * Starting and stopping the clock of a bus takes two messages to the
+	 * RPM and the wait for its answers, so do it only for a reason.
+	 */
+	if (!msm_bus_fabric_writes_qos(fabric, info)) {
+		fabdev->hw_algo.update_bw(hop, info, fabric->pdata, sel_cdata,
+			master_tiers, add_bw);
+		goto out;
 	}
 
 	/* Enable clocks before accessing QoS registers */
@@ -421,6 +452,7 @@ void msm_bus_fabric_update_bw(struct msm_bus_fabric_device *fabdev,
 		clk_disable_unprepare(hop->iface_clk.clk);
 	}
 
+out:
 	fabric->arb_dirty = true;
 }
 
