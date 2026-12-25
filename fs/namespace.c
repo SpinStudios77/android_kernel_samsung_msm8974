@@ -1493,6 +1493,7 @@ static int attach_recursive_mnt(struct mount *source_mnt,
 			struct path *path, struct path *parent_path)
 {
 	LIST_HEAD(tree_list);
+	LIST_HEAD(umount_list);
 	struct mount *dest_mnt = real_mount(path->mnt);
 	struct dentry *dest_dentry = path->dentry;
 	struct mount *child, *p;
@@ -1531,9 +1532,10 @@ static int attach_recursive_mnt(struct mount *source_mnt,
  out_cleanup_ids:
 	while (!list_empty(&tree_list)) {
 		child = list_first_entry(&tree_list, struct mount, mnt_hash);
-		umount_tree(child, 0, &tree_list);
+		umount_tree(child, 0, &umount_list);
 	}
 	br_write_unlock(&vfsmount_lock);
+	release_mounts(&umount_list);
 	cleanup_group_ids(source_mnt, NULL);
  out:
 	return err;
