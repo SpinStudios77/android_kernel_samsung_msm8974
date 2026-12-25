@@ -99,6 +99,23 @@ int __fsnotify_parent(struct path *path, struct dentry *dentry, __u32 mask)
 	if (!(dentry->d_flags & DCACHE_FSNOTIFY_PARENT_WATCHED))
 		return 0;
 
+	/*
+	 * Most watches are only interested in few kinds of events, while every
+	 * read() and write() comes along here. Look at the parent without
+	 * taking a reference first: neither the dentry nor its inode can be
+	 * freed before rcu_read_unlock(), even if the file is just moving to
+	 * another directory.
+	 */
+	rcu_read_lock();
+	parent = ACCESS_ONCE(dentry->d_parent);
+	p_inode = ACCESS_ONCE(parent->d_inode);
+	if (p_inode && fsnotify_inode_watches_children(p_inode) &&
+	    !(p_inode->i_fsnotify_mask & mask)) {
+		rcu_read_unlock();
+		return 0;
+	}
+	rcu_read_unlock();
+
 	parent = dget_parent(dentry);
 	p_inode = parent->d_inode;
 
