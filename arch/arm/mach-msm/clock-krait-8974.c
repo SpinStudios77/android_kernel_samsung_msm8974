@@ -620,8 +620,6 @@ module_param(pvs_config_ver, uint, S_IRUGO);
 
 extern bool is_used_by_scaling(unsigned int freq);
 
-static unsigned int cnt;
-
 ssize_t show_UV_mV_table(struct cpufreq_policy *policy, char *buf)
 {
 	int i, freq, len = 0;
@@ -647,49 +645,55 @@ ssize_t show_UV_mV_table(struct cpufreq_policy *policy, char *buf)
 	return len;
 }
 
-ssize_t store_UV_mV_table(struct cpufreq_policy *policy, char *buf,
+/**
+ * store_UV_mV_table() - Set the voltages of the CPU frequencies
+ * @policy: Policy whose file was written, the table is the same for all CPUs
+ * @buf: One voltage in mV for each line that show_UV_mV_table() prints, in the
+ *	same order, separated by spaces
+ * @count: Length of the text
+ *
+ * A CPU uses the new voltage from its next change of the frequency on.
+ *
+ * Return: @count, or -EINVAL if a value is missing; nothing is changed then
+ */
+ssize_t store_UV_mV_table(struct cpufreq_policy *policy, const char *buf,
 				size_t count)
 {
-	int i, j;
-	int ret = 0;
-	unsigned int val;
-	char size_cur[8];
 	/* use only master core 0 */
 	int num_levels = cpu_clk[0]->vdd_class->num_levels;
-
-	if (cnt) {
-		cnt = 0;
-		return -EINVAL;
-	}
+	const char *p = buf;
+	unsigned int val;
+	int i, j, len, pass;
 
 	/* sanity checks */
 	if (num_levels < 0)
-		return -1;
+		return -EINVAL;
 
-	for (i = 0; i < num_levels; i++) {
-		if (!is_used_by_scaling(cpu_clk[0]->fmax[i] / 1000))
-			continue;
+	/* the first pass only checks whether all values are there */
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0, p = buf; i < num_levels; i++) {
+			if (!is_used_by_scaling(cpu_clk[0]->fmax[i] / 1000))
+				continue;
 
-		ret = sscanf(buf, "%u", &val);
-		if (!ret)
-			return -EINVAL;
+			if (sscanf(p, "%u%n", &val, &len) != 1)
+				return -EINVAL;
+			p += len;
 
-		/* bounds check */
-		val = min( max((unsigned int)val, (unsigned int)CPU_VDD_MIN),
-			(unsigned int)CPU_VDD_MAX);
+			if (!pass)
+				continue;
 
-		/* apply it to all available cores */
-		for (j = 0; j < NR_CPUS; j++)
-			cpu_clk[j]->vdd_class->vdd_uv[i] = val * 1000;
+			/* bounds check */
+			val = clamp_t(unsigned int, val, CPU_VDD_MIN,
+							CPU_VDD_MAX);
 
-		/* Non-standard sysfs interface: advance buf */
-		ret = sscanf(buf, "%s", size_cur);
-		cnt = strlen(size_cur);
-		buf += cnt + 1;
+			/* apply it to all available cores */
+			for (j = 0; j < NR_CPUS; j++)
+				cpu_clk[j]->vdd_class->vdd_uv[i] = val * 1000;
+		}
 	}
-	pr_warn("faux123: user voltage table modified!\n");
+	pr_info("the voltages of the CPUs were changed\n");
 
-	return ret;
+	return count;
 }
 #endif
 
