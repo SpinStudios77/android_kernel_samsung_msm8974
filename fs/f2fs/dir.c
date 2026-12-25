@@ -861,6 +861,17 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 		de_name.name = d->filename[bit_pos];
 		de_name.len = le16_to_cpu(de->name_len);
 
+		/* a damaged length must not lead behind the block */
+		if (unlikely(de_name.len > F2FS_NAME_LEN ||
+			     bit_pos + GET_DENTRY_SLOTS(de_name.len) > d->max)) {
+			f2fs_msg(sbi->sb, KERN_WARNING,
+				"%s: corrupted namelen=%d, run fsck to fix.",
+				__func__, de_name.len);
+			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			err = -EIO;
+			goto out;
+		}
+
 		if (f2fs_encrypted_inode(d->inode)) {
 			int save_len = fstr->len;
 
