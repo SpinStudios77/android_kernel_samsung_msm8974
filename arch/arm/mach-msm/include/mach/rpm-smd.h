@@ -167,6 +167,48 @@ int msm_rpm_send_message(enum msm_rpm_set set, uint32_t rsc_type,
 		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems);
 
 /**
+ * msm_rpm_send_message_batch() - Like msm_rpm_send_message(), but leaves the
+ * waiting to msm_rpm_batch_end() if the calling thread has begun a batch. Only
+ * for messages after which nothing has to happen that needs the change to be
+ * done already.
+ *
+ * @set: if the device is setting the active/sleep set parameter
+ * for the resource
+ * @rsc_type: unsigned 32 bit integer that identifies the type of the resource
+ * @rsc_id: unsigned 32 bit that uniquely identifies a resource within a type
+ * @kvp: array of KVP data.
+ * @nelem: number of KVPs pairs associated with the message.
+ *
+ * returns  0 on success and errno on failure.
+ */
+int msm_rpm_send_message_batch(enum msm_rpm_set set, uint32_t rsc_type,
+		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems);
+
+/**
+ * msm_rpm_wait_for_ack_batch() - Like msm_rpm_wait_for_ack(), but leaves the
+ * waiting to msm_rpm_batch_end() if the calling thread has begun a batch.
+ *
+ * @msg_id: the return from msm_rpm_send_request
+ *
+ * returns 0 on success or errno
+ */
+int msm_rpm_wait_for_ack_batch(uint32_t msg_id);
+
+/**
+ * msm_rpm_batch_begin() - From now on the ..._batch() functions don't wait if
+ * the calling thread uses them. One thread at a time can have a batch, others
+ * wait here. May sleep.
+ */
+void msm_rpm_batch_begin(void);
+
+/**
+ * msm_rpm_batch_end() - Waits for all answers since msm_rpm_batch_begin().
+ *
+ * returns 0 on success or the first error
+ */
+int msm_rpm_batch_end(void);
+
+/**
  * msm_rpm_send_message_noirq() -Wrapper function for clients to send data
  * given an array of key value pairs. This function is similar to the
  * msm_rpm_send_message() except that it has to be called with interrupts
@@ -254,6 +296,27 @@ static inline int msm_rpm_wait_for_ack(uint32_t msg_id)
 {
 	return 0;
 
+}
+
+static inline int msm_rpm_wait_for_ack_batch(uint32_t msg_id)
+{
+	return 0;
+}
+
+static inline int msm_rpm_send_message_batch(enum msm_rpm_set set,
+		uint32_t rsc_type, uint32_t rsc_id, struct msm_rpm_kvp *kvp,
+		int nelems)
+{
+	return 0;
+}
+
+static inline void msm_rpm_batch_begin(void)
+{
+}
+
+static inline int msm_rpm_batch_end(void)
+{
+	return 0;
 }
 static inline int msm_rpm_wait_for_ack_noirq(uint32_t msg_id)
 {

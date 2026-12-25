@@ -1155,6 +1155,97 @@ int msm_rpm_send_request_noirq(struct msm_rpm_request *handle)
 }
 EXPORT_SYMBOL(msm_rpm_send_request_noirq);
 
+/* Most answers a batch can hold before it has to collect them */
+#define MSM_RPM_BATCH_MAX 32
+
+/*
+ * Messages whose answers are collected later, see msm_rpm_batch_begin().
+ * Everything but the owner belongs to the owner, which is NULL if nobody has a
+ * batch. msm_rpm_batch_lock makes sure that there is only one at a time.
+ */
+static struct {
+	struct task_struct *owner;
+	int num;
+	int error;
+	uint32_t msg_id[MSM_RPM_BATCH_MAX];
+} msm_rpm_batch;
+static DEFINE_MUTEX(msm_rpm_batch_lock);
+
+/**
+ * msm_rpm_batch_collect() - Wait for all answers of the batch
+ *
+ * Remembers the first error, and empties the list.
+ */
+static void msm_rpm_batch_collect(void)
+{
+	int i, rc;
+
+	for (i = 0; i < msm_rpm_batch.num; i++) {
+		rc = msm_rpm_wait_for_ack(msm_rpm_batch.msg_id[i]);
+		if (rc && !msm_rpm_batch.error)
+			msm_rpm_batch.error = rc;
+	}
+	msm_rpm_batch.num = 0;
+}
+
+/**
+ * msm_rpm_batch_begin() - Collect the answers to the next messages later
+ *
+ * Until msm_rpm_batch_end(), msm_rpm_wait_for_ack_batch() doesn't wait if the
+ * calling thread uses it, so that the thread can send the next message at
+ * once. The RPM handles the messages in the order it gets them. May sleep.
+ */
+void msm_rpm_batch_begin(void)
+{
+	mutex_lock(&msm_rpm_batch_lock);
+	msm_rpm_batch.num = 0;
+	msm_rpm_batch.error = 0;
+	ACCESS_ONCE(msm_rpm_batch.owner) = current;
+}
+EXPORT_SYMBOL(msm_rpm_batch_begin);
+
+/**
+ * msm_rpm_batch_end() - Wait for all answers since msm_rpm_batch_begin()
+ *
+ * Returns 0 or the first error the RPM reported.
+ */
+int msm_rpm_batch_end(void)
+{
+	int rc;
+
+	ACCESS_ONCE(msm_rpm_batch.owner) = NULL;
+	msm_rpm_batch_collect();
+	rc = msm_rpm_batch.error;
+	mutex_unlock(&msm_rpm_batch_lock);
+
+	return rc;
+}
+EXPORT_SYMBOL(msm_rpm_batch_end);
+
+/**
+ * msm_rpm_wait_for_ack_batch() - Wait for the answer to a message, or leave
+ *				  that to msm_rpm_batch_end()
+ * @msg_id: id of the message
+ *
+ * Only for messages after which nothing has to happen that needs the change
+ * to be done already. Raising a voltage, for example, has to be finished
+ * before the clock that needs it is raised.
+ *
+ * Returns 0 or an error. Within a batch errors are only known in the end.
+ */
+int msm_rpm_wait_for_ack_batch(uint32_t msg_id)
+{
+	if (!msg_id || ACCESS_ONCE(msm_rpm_batch.owner) != current)
+		return msm_rpm_wait_for_ack(msg_id);
+
+	if (msm_rpm_batch.num == MSM_RPM_BATCH_MAX)
+		msm_rpm_batch_collect();
+	msm_rpm_batch.msg_id[msm_rpm_batch.num++] = msg_id;
+
+	return 0;
+}
+EXPORT_SYMBOL(msm_rpm_wait_for_ack_batch);
+
 int msm_rpm_wait_for_ack(uint32_t msg_id)
 {
 	struct msm_rpm_wait_data *elem;
@@ -1244,8 +1335,20 @@ wait_ack_cleanup:
 }
 EXPORT_SYMBOL(msm_rpm_wait_for_ack_noirq);
 
-int msm_rpm_send_message(enum msm_rpm_set set, uint32_t rsc_type,
-		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems)
+/**
+ * __msm_rpm_send_message() - Send a message and wait for the answer
+ * @set: active or sleep set
+ * @rsc_type: type of the resource
+ * @rsc_id: number of the resource
+ * @kvp: keys and values
+ * @nelems: number of keys
+ * @batch: leave the waiting to the end of the batch, if there is one
+ *
+ * Returns 0 or an error.
+ */
+static int __msm_rpm_send_message(enum msm_rpm_set set, uint32_t rsc_type,
+		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems,
+		bool batch)
 {
 	int i, rc;
 	struct msm_rpm_request *req =
@@ -1260,12 +1363,28 @@ int msm_rpm_send_message(enum msm_rpm_set set, uint32_t rsc_type,
 			goto bail;
 	}
 
-	rc = msm_rpm_wait_for_ack(msm_rpm_send_request(req));
+	rc = msm_rpm_send_request(req);
+	rc = batch ? msm_rpm_wait_for_ack_batch(rc) : msm_rpm_wait_for_ack(rc);
 bail:
 	msm_rpm_free_request(req);
 	return rc;
 }
+
+int msm_rpm_send_message(enum msm_rpm_set set, uint32_t rsc_type,
+		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems)
+{
+	return __msm_rpm_send_message(set, rsc_type, rsc_id, kvp, nelems,
+			false);
+}
 EXPORT_SYMBOL(msm_rpm_send_message);
+
+int msm_rpm_send_message_batch(enum msm_rpm_set set, uint32_t rsc_type,
+		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems)
+{
+	return __msm_rpm_send_message(set, rsc_type, rsc_id, kvp, nelems,
+			true);
+}
+EXPORT_SYMBOL(msm_rpm_send_message_batch);
 
 int msm_rpm_send_message_noirq(enum msm_rpm_set set, uint32_t rsc_type,
 		uint32_t rsc_id, struct msm_rpm_kvp *kvp, int nelems)

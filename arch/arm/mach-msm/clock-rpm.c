@@ -64,6 +64,18 @@ static int clk_rpmrs_is_enabled(struct rpm_clk *r)
 	return !!clk_rpmrs_get_rate(r);
 }
 
+/**
+ * clk_rpmrs_set_rate_smd() - Tell the RPM the rate of a clock
+ * @r: the clock
+ * @value: rate in kHz, or 0 and 1 for a clock that is only switched
+ * @context: active or sleep set
+ *
+ * The bus driver sets the clocks of several buses in a row and waits for all
+ * of them in the end, within msm_rpm_batch_begin() and msm_rpm_batch_end().
+ * Everybody else waits here until the RPM has done it.
+ *
+ * Returns 0 or an error.
+ */
 static int clk_rpmrs_set_rate_smd(struct rpm_clk *r, uint32_t value,
 				uint32_t context)
 {
@@ -73,8 +85,8 @@ static int clk_rpmrs_set_rate_smd(struct rpm_clk *r, uint32_t value,
 		.length = sizeof(value),
 	};
 
-	return msm_rpm_send_message(context, r->rpm_res_type, r->rpm_clk_id,
-			&kvp, 1);
+	return msm_rpm_send_message_batch(context, r->rpm_res_type,
+			r->rpm_clk_id, &kvp, 1);
 }
 
 static int clk_rpmrs_handoff_smd(struct rpm_clk *r)

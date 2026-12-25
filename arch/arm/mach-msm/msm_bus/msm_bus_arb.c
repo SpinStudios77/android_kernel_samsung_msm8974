@@ -24,6 +24,7 @@
 #include <linux/radix-tree.h>
 #include <linux/clk.h>
 #include <mach/msm_bus.h>
+#include <mach/rpm-smd.h>
 #include "msm_bus_core.h"
 #ifdef DEBUG_MSM_BUS_ARB_REQ
 #include <asm/arch_timer.h>
@@ -760,7 +761,17 @@ int msm_bus_scale_client_update_request(uint32_t cl, unsigned index)
 	client->curr = index;
 	ctx = ACTIVE_CTX;
 	msm_bus_dbg_client_data(client->pdata, index, cl);
+
+	/*
+	 * Clocks and bandwidths of all buses go to the RPM at once. It needs
+	 * about 0.2 ms to wake up for a message, but only 0.06 ms for each
+	 * further one that is waiting already.
+	 */
+	msm_rpm_batch_begin();
 	bus_for_each_dev(&msm_bus_type, NULL, NULL, msm_bus_commit_fn);
+	if (msm_rpm_batch_end())
+		MSM_BUS_ERR("RPM refused a request of client %s\n",
+			client->pdata->name);
 
 err:
 #ifdef SEC_FEATURE_USE_RT_MUTEX
