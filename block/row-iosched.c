@@ -26,6 +26,7 @@
 #include <linux/compiler.h>
 #include <linux/blktrace_api.h>
 #include <linux/hrtimer.h>
+#include "blk-cgroup.h"
 
 /*
  * enum row_queue_prio - Priorities of the ROW queues
@@ -187,6 +188,10 @@ struct starvation_data {
  * @last_served_ioprio_class: I/O priority class that was last dispatched from
  * @reg_prio_starvation: starvation data for REGULAR priority queues
  * @low_prio_starvation: starvation data for LOW priority queues
+ * @background_low:	treat reads of background apps as LOW priority
+ * @low_wait_ms:	a LOW priority request that waited for so long gets its
+ *			turn, but not more than every ROW_LOW_MIN_GAP requests
+ * @low_reads_in_row:	LOW priority reads since the last request of another kind
  * @cycle_flags:	used for marking unserved queueus
  *
  */
@@ -205,6 +210,13 @@ struct row_data {
 	struct starvation_data		reg_prio_starvation;
 #define	ROW_LOW_STARVATION_TOLLERANCE	10000
 	struct starvation_data		low_prio_starvation;
+
+	int				background_low;
+#define	ROW_LOW_WAIT_MSEC	100
+	int				low_wait_ms;
+#define	ROW_LOW_MIN_GAP		8
+#define	ROW_LOW_READS_PER_WRITE	32
+	int				low_reads_in_row;
 
 	unsigned int			cycle_flags;
 };
@@ -364,6 +376,69 @@ static inline bool row_low_req_pending(struct row_data *rd)
 		if (!list_empty(&rd->row_queues[i].fifo))
 			return true;
 	return false;
+}
+
+/**
+ * row_task_in_background() - Does the running task belong to a background app?
+ *
+ * Android moves such tasks into a group of their own (/dev/blkio/background).
+ *
+ * Return: true if the task isn't in the root group
+ */
+static bool row_task_in_background(void)
+{
+	bool ret;
+
+	rcu_read_lock();
+	ret = task_blkio_cgroup(current) != &blkio_root_cgroup;
+	rcu_read_unlock();
+	return ret;
+}
+
+/**
+ * row_low_starved() - Do the LOW priority requests have to get a turn now?
+ * @rd:		pointer to struct row_data
+ *
+ * Somebody may be waiting for them who is important, for example because of a
+ * lock that a background app holds.
+ *
+ * Return: true if one of them waited for too long
+ */
+static bool row_low_starved(struct row_data *rd)
+{
+	int i, served = rd->low_prio_starvation.starvation_counter;
+
+	if (!row_low_req_pending(rd))
+		return false;
+	if (served >= rd->low_prio_starvation.starvation_limit)
+		return true;
+	if (served < ROW_LOW_MIN_GAP)
+		return false;
+
+	for (i = ROWQ_LOW_PRIO_IDX; i < ROWQ_MAX_PRIO; i++) {
+		struct list_head *fifo = &rd->row_queues[i].fifo;
+
+		if (!list_empty(fifo) && time_after(jiffies,
+		    rq_fifo_time(rq_entry_fifo(fifo->next)) +
+		    msecs_to_jiffies(rd->low_wait_ms)))
+			return true;
+	}
+	return false;
+}
+
+/**
+ * row_low_read_before_write() - LOW priority read or simple write next?
+ * @rd:		pointer to struct row_data
+ *
+ * Nobody waits for simple writes, so reads go first, also those of background
+ * apps. Every ROW_LOW_READS_PER_WRITE of them a write gets its turn.
+ *
+ * Return: true for the read
+ */
+static bool row_low_read_before_write(struct row_data *rd)
+{
+	return !list_empty(&rd->row_queues[ROWQ_PRIO_LOW_READ].fifo) &&
+	       rd->low_reads_in_row < ROW_LOW_READS_PER_WRITE;
 }
 
 /******************* Elevator callback functions *********************/
@@ -587,11 +662,13 @@ static void row_dispatch_insert(struct row_data *rd, struct request *rq)
 			rd->low_prio_starvation.starvation_counter++;
 	} else if (rqueue->prio < ROWQ_LOW_PRIO_IDX) {
 		rd->last_served_ioprio_class = IOPRIO_CLASS_BE;
+		rd->low_reads_in_row = 0;
 		rd->reg_prio_starvation.starvation_counter = 0;
 		if (row_low_req_pending(rd))
 			rd->low_prio_starvation.starvation_counter++;
 	} else {
 		rd->last_served_ioprio_class = IOPRIO_CLASS_IDLE;
+		rd->low_reads_in_row++;
 		rd->low_prio_starvation.starvation_counter = 0;
 	}
 }
@@ -634,9 +711,7 @@ static int row_get_ioprio_class_to_serve(struct row_data *rd, int force)
 			    (rd->reg_prio_starvation.starvation_counter >=
 			     rd->reg_prio_starvation.starvation_limit))
 				ret = IOPRIO_CLASS_BE;
-			else if (row_low_req_pending(rd) &&
-			    (rd->low_prio_starvation.starvation_counter >=
-			     rd->low_prio_starvation.starvation_limit))
+			else if (row_low_starved(rd))
 				ret = IOPRIO_CLASS_IDLE;
 			else
 				ret = IOPRIO_CLASS_RT;
@@ -669,9 +744,8 @@ check_idling:
 			    !force && row_queues_def[i].idling_enabled)
 				goto initiate_idling;
 		} else {
-			if (row_low_req_pending(rd) &&
-			    (rd->low_prio_starvation.starvation_counter >=
-			     rd->low_prio_starvation.starvation_limit))
+			if (row_low_starved(rd) || (i == ROWQ_PRIO_REG_WRITE &&
+			    row_low_read_before_write(rd)))
 				ret = IOPRIO_CLASS_IDLE;
 			else
 				ret = IOPRIO_CLASS_BE;
@@ -847,6 +921,8 @@ static void *row_init_queue(struct request_queue *q)
 			ROW_REG_STARVATION_TOLLERANCE;
 	rdata->low_prio_starvation.starvation_limit =
 			ROW_LOW_STARVATION_TOLLERANCE;
+	rdata->background_low = 1;
+	rdata->low_wait_ms = ROW_LOW_WAIT_MSEC;
 	/*
 	 * Currently idling is enabled only for READ queues. If we want to
 	 * enable it for write queues also, note that idling frequency will
@@ -950,7 +1026,10 @@ static enum row_queue_prio row_get_queue_prio(struct request *rq,
 	case IOPRIO_CLASS_NONE:
 	case IOPRIO_CLASS_BE:
 	default:
-		if (data_dir == READ)
+		if (data_dir == READ && rd->background_low &&
+		    row_task_in_background())
+			q_type = ROWQ_PRIO_LOW_READ;
+		else if (data_dir == READ)
 			q_type = ROWQ_PRIO_REG_READ;
 		else if (is_sync)
 			q_type = ROWQ_PRIO_REG_SWRITE;
@@ -960,6 +1039,25 @@ static enum row_queue_prio row_get_queue_prio(struct request *rq,
 	}
 
 	return q_type;
+}
+
+/**
+ * row_allow_merge() - May this bio become a part of that request?
+ * @q:		requests queue
+ * @rq:		request that waits in the scheduler
+ * @bio:	bio of the running task
+ *
+ * A read of the app in front must not wait together with one of a background app.
+ *
+ * Return: 1 if they may be merged, 0 if the bio needs a request of its own
+ */
+static int row_allow_merge(struct request_queue *q, struct request *rq,
+			   struct bio *bio)
+{
+	struct row_queue *rqueue = RQ_ROWQ(rq);
+
+	return !rqueue || rqueue->prio != ROWQ_PRIO_LOW_READ ||
+	       row_task_in_background();
 }
 
 /*
@@ -1024,6 +1122,8 @@ SHOW_FUNCTION(row_reg_starv_limit_show,
 	rowd->reg_prio_starvation.starvation_limit);
 SHOW_FUNCTION(row_low_starv_limit_show,
 	rowd->low_prio_starvation.starvation_limit);
+SHOW_FUNCTION(row_background_low_show, rowd->background_low);
+SHOW_FUNCTION(row_low_wait_ms_show, rowd->low_wait_ms);
 #undef SHOW_FUNCTION
 
 #define STORE_FUNCTION(__FUNC, __PTR, MIN, MAX)			\
@@ -1071,6 +1171,8 @@ STORE_FUNCTION(row_low_starv_limit_store,
 			&rowd->low_prio_starvation.starvation_limit,
 			1, INT_MAX);
 
+STORE_FUNCTION(row_background_low_store, &rowd->background_low, 0, 1);
+STORE_FUNCTION(row_low_wait_ms_store, &rowd->low_wait_ms, 0, 60000);
 #undef STORE_FUNCTION
 
 #define ROW_ATTR(name) \
@@ -1089,11 +1191,14 @@ static struct elv_fs_entry row_attrs[] = {
 	ROW_ATTR(rd_idle_data_freq),
 	ROW_ATTR(reg_starv_limit),
 	ROW_ATTR(low_starv_limit),
+	ROW_ATTR(background_low),
+	ROW_ATTR(low_wait_ms),
 	__ATTR_NULL
 };
 
 static struct elevator_type iosched_row = {
 	.ops = {
+		.elevator_allow_merge_fn	= row_allow_merge,
 		.elevator_merge_req_fn		= row_merged_requests,
 		.elevator_dispatch_fn		= row_dispatch_requests,
 		.elevator_add_req_fn		= row_add_request,
