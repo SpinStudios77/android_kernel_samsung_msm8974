@@ -1107,8 +1107,9 @@ static int cpp_close_node(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		pr_debug("%s: DEBUG_R1: 0x%x\n", __func__,
 			 msm_camera_io_r(cpp_dev->cpp_hw_base + 0x8C));
 		msm_camera_io_w(0x0, cpp_dev->base + MSM_CPP_MICRO_CLKEN_CTL);
-		cpp_deinit_mem(cpp_dev);
+		/* This still unmaps buffers with the ION client, which cpp_deinit_mem() destroys. */
 		cpp_release_hardware(cpp_dev);
+		cpp_deinit_mem(cpp_dev);
 		cpp_dev->state = CPP_STATE_OFF;
 	}
 
