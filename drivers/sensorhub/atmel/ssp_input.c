@@ -276,6 +276,14 @@ void report_geomagnetic_raw_data(struct ssp_data *data,
 	data->buf[GEOMAGNETIC_RAW].z = magrawdata->z;
 }
 
+/**
+ * report_temp_humidity_data - pass a value of the temperature and humidity sensor on
+ * @data: the sensor hub
+ * @temp_humi_data: temperature, humidity, and whether the phone should stay awake for it
+ *
+ * The hub sends one every 10 seconds, even if nobody has switched the sensor on or if it
+ * was removed. TWRP takes every input event for a touch: its screen came back on each time.
+ */
 void report_temp_humidity_data(struct ssp_data *data,
 	struct sensor_value *temp_humi_data)
 {
@@ -285,6 +293,10 @@ void report_temp_humidity_data(struct ssp_data *data,
 		temp_humi_data->data[1];
 	data->buf[TEMPERATURE_HUMIDITY_SENSOR].data[2] =
 		temp_humi_data->data[2];
+
+	if (!(atomic_read(&data->aSensorEnable) &
+	      (1 << TEMPERATURE_HUMIDITY_SENSOR)))
+		return;
 
 	/* Temperature */
 	input_report_rel(data->temp_humi_input_dev, REL_HWHEEL,
