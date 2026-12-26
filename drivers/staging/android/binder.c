@@ -30,6 +30,7 @@
 #include <linux/nsproxy.h>
 #include <linux/poll.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/rbtree.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
@@ -160,7 +161,7 @@ enum binder_stat_types {
 };
 
 struct binder_stats {
-	int br[_IOC_NR(BR_FAILED_REPLY) + 1];
+	int br[_IOC_NR(BR_FROZEN_REPLY) + 1];
 	int bc[_IOC_NR(BC_REPLY_SG) + 1];
 	int obj_created[BINDER_STAT_COUNT];
 	int obj_deleted[BINDER_STAT_COUNT];
@@ -344,6 +345,9 @@ struct binder_proc {
 	long default_priority;
 	struct dentry *debugfs_entry;
 	struct binder_context *context;
+	bool is_frozen;		/* sync transactions to it fail, see BINDER_FREEZE */
+	bool sync_recv;		/* there was one since it was frozen */
+	bool async_recv;	/* the same for oneway transactions, these wait */
 };
 
 enum {
@@ -2109,6 +2113,18 @@ static void binder_transaction(struct binder_proc *proc,
 			}
 		}
 	}
+	if (!reply && target_proc->is_frozen) {
+		/*
+		 * Nobody there answers. The caller gets an error at once instead of
+		 * waiting; oneway transactions are delivered when it runs again.
+		 */
+		if (!(tr->flags & TF_ONE_WAY)) {
+			target_proc->sync_recv = true;
+			return_error = BR_FROZEN_REPLY;
+			goto err_dead_binder;
+		}
+		target_proc->async_recv = true;
+	}
 	if (target_thread) {
 		e->to_thread = target_thread->pid;
 		target_list = &target_thread->todo;
@@ -3400,6 +3416,140 @@ out:
 	return ret;
 }
 
+/**
+ * binder_list_has_transaction() - is a transaction among the work of a list?
+ * @list:	todo list of a process, a thread or a node
+ *
+ * Return: true if so
+ */
+static bool binder_list_has_transaction(struct list_head *list)
+{
+	struct binder_work *w;
+
+	list_for_each_entry(w, list, entry)
+		if (w->type == BINDER_WORK_TRANSACTION)
+			return true;
+	return false;
+}
+
+/**
+ * binder_txns_pending() - does a process have transactions that aren't finished?
+ * @proc:	the process
+ *
+ * That is: some wait for it, it is working on one, or it waits for an answer itself.
+ *
+ * Return: true if so
+ */
+static bool binder_txns_pending(struct binder_proc *proc)
+{
+	struct rb_node *n;
+
+	if (binder_list_has_transaction(&proc->todo))
+		return true;
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		struct binder_thread *thread =
+			rb_entry(n, struct binder_thread, rb_node);
+
+		if (thread->transaction_stack ||
+		    binder_list_has_transaction(&thread->todo))
+			return true;
+	}
+	for (n = rb_first(&proc->nodes); n; n = rb_next(n))
+		if (!list_empty(&rb_entry(n, struct binder_node, rb_node)->async_todo))
+			return true;
+	return false;
+}
+
+/**
+ * binder_set_frozen() - mark a process as frozen or not
+ * @pid:	the process; it may use several binder devices
+ * @frozen:	the mark
+ *
+ * Return: how often it has opened a binder device
+ */
+static int binder_set_frozen(int pid, bool frozen)
+{
+	struct binder_proc *proc;
+	struct hlist_node *pos;
+	int n = 0;
+
+	hlist_for_each_entry(proc, pos, &binder_procs, proc_node) {
+		if (proc->pid != pid)
+			continue;
+		proc->sync_recv = false;
+		proc->async_recv = false;
+		proc->is_frozen = frozen;
+		n++;
+	}
+	return n;
+}
+
+/**
+ * binder_ioctl_freeze() - BINDER_FREEZE
+ * @info:	which process, whether to freeze it and how long to wait until its
+ *		transactions are finished
+ *
+ * The lock is held, but given up while waiting. Therefore the process is looked up
+ * again each time: it may be gone.
+ *
+ * Return: 0, -EINVAL if there is no such process, -EAGAIN if it still has transactions;
+ *	   it isn't frozen then
+ */
+static int binder_ioctl_freeze(struct binder_freeze_info *info)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(info->timeout_ms);
+
+	if (!binder_set_frozen(info->pid, info->enable))
+		return -EINVAL;
+	if (!info->enable)
+		return 0;
+
+	for (;;) {
+		struct binder_proc *proc;
+		struct hlist_node *pos;
+		bool pending = false;
+
+		hlist_for_each_entry(proc, pos, &binder_procs, proc_node)
+			if (proc->pid == info->pid && binder_txns_pending(proc))
+				pending = true;
+		if (!pending)
+			return 0;
+		if (!info->timeout_ms || time_after(jiffies, end) ||
+		    signal_pending(current))
+			break;
+		binder_unlock(__func__);
+		usleep_range(1000, 2000);
+		binder_lock(__func__);
+	}
+
+	binder_set_frozen(info->pid, false);
+	return -EAGAIN;
+}
+
+/**
+ * binder_ioctl_get_frozen_info() - BINDER_GET_FROZEN_INFO
+ * @info:	which process; gets what was sent to it since it was frozen
+ *
+ * Return: 0, -EINVAL if there is no such process
+ */
+static int binder_ioctl_get_frozen_info(struct binder_frozen_status_info *info)
+{
+	struct binder_proc *proc;
+	struct hlist_node *pos;
+	int ret = -EINVAL;
+
+	info->sync_recv = 0;
+	info->async_recv = 0;
+	hlist_for_each_entry(proc, pos, &binder_procs, proc_node) {
+		if (proc->pid != info->pid)
+			continue;
+		ret = 0;
+		info->sync_recv |= proc->sync_recv | binder_txns_pending(proc) << 1;
+		info->async_recv |= proc->async_recv;
+	}
+	return ret;
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -3494,6 +3644,34 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_SET_CONTEXT_MGR:
 		ret = binder_ioctl_set_ctx_mgr(filp, NULL);
 		break;
+	case BINDER_FREEZE: {
+		struct binder_freeze_info info;
+
+		if (copy_from_user(&info, ubuf, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		ret = binder_ioctl_freeze(&info);
+		if (ret < 0)
+			goto err;
+		break;
+	}
+	case BINDER_GET_FROZEN_INFO: {
+		struct binder_frozen_status_info info;
+
+		if (copy_from_user(&info, ubuf, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		ret = binder_ioctl_get_frozen_info(&info);
+		if (ret < 0)
+			goto err;
+		if (copy_to_user(ubuf, &info, sizeof(info))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		break;
+	}
 	case BINDER_THREAD_EXIT:
 		binder_debug(BINDER_DEBUG_THREADS, "%d:%d exit\n",
 			     proc->pid, thread->pid);
@@ -4186,7 +4364,8 @@ static const char *binder_return_strings[] = {
 	"BR_FINISHED",
 	"BR_DEAD_BINDER",
 	"BR_CLEAR_DEATH_NOTIFICATION_DONE",
-	"BR_FAILED_REPLY"
+	"BR_FAILED_REPLY",
+	"BR_FROZEN_REPLY"
 };
 
 static const char *binder_command_strings[] = {
