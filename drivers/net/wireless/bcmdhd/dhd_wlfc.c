@@ -28,6 +28,10 @@
 #include <typedefs.h>
 #include <osl.h>
 
+#include <linux/mm.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+
 #include <bcmutils.h>
 #include <bcmendian.h>
 
@@ -162,13 +166,60 @@ exit:
 		pq->hi_prec = (uint8)prec;
 }
 
-/* Create a place to store all packet pointers submitted to the firmware until
-	a status comes back, suppress or otherwise.
+/**
+ * dhd_wlfc_zalloc() - get one of the large buffers of the flow control
+ * @size: size in bytes, up to 64 KB
+ *
+ * These buffers are only used by the CPU, so they need not be one piece of
+ * memory. Such large pieces are hard to find once the phone has run for some
+ * hours. Must not be called with the wlfc lock held, so it may wait for memory.
+ *
+ * Return: the buffer, filled with zeros, or NULL if there is no memory.
+ */
+static void *
+dhd_wlfc_zalloc(uint size)
+{
+	void *buf;
 
-	hang-er: noun, a contrivance on which things are hung, as a hook.
-*/
+	if (!CAN_SLEEP())
+		return kzalloc(size, GFP_ATOMIC);
+
+	buf = kzalloc(size, GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY);
+	if (buf == NULL)
+		buf = vzalloc(size);
+
+	return buf;
+}
+
+/**
+ * dhd_wlfc_zfree() - give back a buffer from dhd_wlfc_zalloc()
+ * @buf: the buffer, may be NULL
+ *
+ * Must not be called with the wlfc lock held.
+ */
+static void
+dhd_wlfc_zfree(void *buf)
+{
+	if (is_vmalloc_addr(buf))
+		vfree(buf);
+	else
+		kfree(buf);
+}
+
+/**
+ * _dhd_wlfc_hanger_create() - make the list of packets in the firmware
+ * @max_items: number of packets it can hold
+ *
+ * Create a place to store all packet pointers submitted to the firmware until
+ * a status comes back, suppress or otherwise.
+ *
+ * hang-er: noun, a contrivance on which things are hung, as a hook.
+ *
+ * Return: the list, or NULL if there is no memory. Free it with
+ * dhd_wlfc_zfree().
+ */
 static void*
-_dhd_wlfc_hanger_create(osl_t *osh, int max_items)
+_dhd_wlfc_hanger_create(int max_items)
 {
 	int i;
 	wlfc_hanger_t* hanger;
@@ -176,28 +227,16 @@ _dhd_wlfc_hanger_create(osl_t *osh, int max_items)
 	/* allow only up to a specific size for now */
 	ASSERT(max_items == WLFC_HANGER_MAXITEMS);
 
-	if ((hanger = (wlfc_hanger_t*)MALLOC(osh, WLFC_HANGER_SIZE(max_items))) == NULL)
+	hanger = (wlfc_hanger_t*)dhd_wlfc_zalloc(WLFC_HANGER_SIZE(max_items));
+	if (hanger == NULL)
 		return NULL;
 
-	memset(hanger, 0, WLFC_HANGER_SIZE(max_items));
 	hanger->max_items = max_items;
 
 	for (i = 0; i < hanger->max_items; i++) {
 		hanger->items[i].state = WLFC_HANGER_ITEM_STATE_FREE;
 	}
 	return hanger;
-}
-
-static int
-_dhd_wlfc_hanger_delete(osl_t *osh, void* hanger)
-{
-	wlfc_hanger_t* h = (wlfc_hanger_t*)hanger;
-
-	if (h) {
-		MFREE(osh, h, WLFC_HANGER_SIZE(h->max_items));
-		return BCME_OK;
-	}
-	return BCME_BADARG;
 }
 
 static uint16
@@ -2577,14 +2616,35 @@ bool dhd_wlfc_is_supported(dhd_pub_t *dhd)
 	return rc;
 }
 
+/**
+ * dhd_wlfc_enable() - set up the flow control on the side of the phone
+ * @dhd: the driver
+ *
+ * Return: BCME_OK if it is set up or not wanted, BCME_NOMEM without memory,
+ * BCME_BADARG without a driver.
+ */
 int dhd_wlfc_enable(dhd_pub_t *dhd)
 {
 	int i, rc = BCME_OK;
 	athost_wl_status_info_t* wlfc;
+	void *state, *hanger;
 
 	if (dhd == NULL) {
 		DHD_ERROR(("Error: %s():%d\n", __FUNCTION__, __LINE__));
 		return BCME_BADARG;
+	}
+
+	/* A quick look without the lock, checked again below */
+	if (!dhd->wlfc_enabled || dhd->wlfc_state)
+		return BCME_OK;
+
+	/* allocate space to track txstatus propagated from firmware */
+	state = dhd_wlfc_zalloc(sizeof(athost_wl_status_info_t));
+	hanger = _dhd_wlfc_hanger_create(WLFC_HANGER_MAXITEMS);
+	if (state == NULL || hanger == NULL) {
+		dhd_wlfc_zfree(state);
+		dhd_wlfc_zfree(hanger);
+		return BCME_NOMEM;
 	}
 
 	dhd_os_wlfc_block(dhd);
@@ -2594,32 +2654,18 @@ int dhd_wlfc_enable(dhd_pub_t *dhd)
 		goto exit;
 	}
 
-	/* allocate space to track txstatus propagated from firmware */
-	dhd->wlfc_state = DHD_OS_PREALLOC(dhd, DHD_PREALLOC_DHD_WLFC_INFO,
-			sizeof(athost_wl_status_info_t));
-
-	if (dhd->wlfc_state == NULL) {
-		rc = BCME_NOMEM;
-		goto exit;
-	}
-
 	/* initialize state space */
-	wlfc = (athost_wl_status_info_t*)dhd->wlfc_state;
-	memset(wlfc, 0, sizeof(athost_wl_status_info_t));
+	dhd->wlfc_state = state;
+	wlfc = (athost_wl_status_info_t*)state;
+	state = NULL;
 
 	/* remember osh & dhdp */
 	wlfc->osh = dhd->osh;
 	wlfc->dhdp = dhd;
 
 	if (!WLFC_GET_AFQ(dhd->wlfc_mode)) {
-		wlfc->hanger = _dhd_wlfc_hanger_create(dhd->osh, WLFC_HANGER_MAXITEMS);
-		if (wlfc->hanger == NULL) {
-			DHD_OS_PREFREE(dhd, DHD_PREALLOC_DHD_WLFC_INFO,
-				dhd->wlfc_state, sizeof(athost_wl_status_info_t));
-			dhd->wlfc_state = NULL;
-			rc = BCME_NOMEM;
-			goto exit;
-		}
+		wlfc->hanger = hanger;
+		hanger = NULL;
 	}
 
 	dhd->proptxstatus_mode = WLFC_FCMODE_EXPLICIT_CREDIT;
@@ -2646,6 +2692,10 @@ int dhd_wlfc_enable(dhd_pub_t *dhd)
 
 exit:
 	dhd_os_wlfc_unblock(dhd);
+
+	/* What was not needed after all */
+	dhd_wlfc_zfree(state);
+	dhd_wlfc_zfree(hanger);
 
 	return rc;
 }
@@ -3345,6 +3395,7 @@ dhd_wlfc_deinit(dhd_pub_t *dhd)
 	char iovbuf[32]; /* Room for "ampdu_hostreorder" or "tlv" + '\0' + parameter */
 	/* cleanup all psq related resources */
 	athost_wl_status_info_t* wlfc;
+	void *hanger;
 	uint32 tlv = 0;
 	uint32 hostreorder = 0;
 	int ret = BCME_OK;
@@ -3422,20 +3473,18 @@ dhd_wlfc_deinit(dhd_pub_t *dhd)
 
 	_dhd_wlfc_cleanup(dhd, NULL, NULL);
 
-	if (!WLFC_GET_AFQ(dhd->wlfc_mode)) {
-		/* delete hanger */
-		_dhd_wlfc_hanger_delete(dhd->osh, wlfc->hanger);
-	}
-
-
-	/* free top structure */
-	DHD_OS_PREFREE(dhd, DHD_PREALLOC_DHD_WLFC_INFO,
-		dhd->wlfc_state, sizeof(athost_wl_status_info_t));
+	hanger = wlfc->hanger;
 	dhd->wlfc_state = NULL;
 	dhd->proptxstatus_mode = hostreorder ?
 		WLFC_ONLY_AMPDU_HOSTREORDER : WLFC_FCMODE_NONE;
 
 	dhd_os_wlfc_unblock(dhd);
+
+	/* Nobody can find them any more; freed here because it may not happen
+	 * under the lock
+	 */
+	dhd_wlfc_zfree(hanger);
+	dhd_wlfc_zfree(wlfc);
 
 	if (dhd->plat_deinit)
 		dhd->plat_deinit((void *)dhd);
