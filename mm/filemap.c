@@ -1590,6 +1590,13 @@ static int page_cache_read(struct file *file, pgoff_t offset)
 #define MMAP_LOTSAMISS  (100)
 
 /*
+ * How much is read at once when a page of a mapped file is missing, in KB; the read-ahead of
+ * the storage is the upper limit. Programs jump around in their code: of the usual 128 KB
+ * they used little, and the rest pushed other pages out of the memory.
+ */
+int sysctl_mmap_readaround_kbytes = 32;
+
+/*
  * Synchronous readahead happens when we don't even find
  * a page in the page cache at all.
  */
@@ -1627,7 +1634,10 @@ static void do_sync_mmap_readahead(struct vm_area_struct *vma,
 	/*
 	 * mmap read-around
 	 */
-	ra_pages = max_sane_readahead(ra->ra_pages);
+	ra_pages = max_sane_readahead(min_t(unsigned long, ra->ra_pages,
+			sysctl_mmap_readaround_kbytes >> (PAGE_SHIFT - 10)));
+	if (!ra_pages)
+		return;
 	ra->start = max_t(long, 0, offset - ra_pages / 2);
 	ra->size = ra_pages;
 	ra->async_size = ra_pages / 4;
