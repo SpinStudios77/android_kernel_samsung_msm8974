@@ -1547,6 +1547,8 @@ struct task_struct {
 	struct css_set __rcu *cgroups;
 	/* cg_list protected by css_set_lock and tsk->alloc_lock */
 	struct list_head cg_list;
+	/* its cgroup2 group is told to freeze, see cgroup2_freeze_write() */
+	unsigned char cgroup2_freeze;
 #endif
 #ifdef CONFIG_FUTEX
 	struct robust_list_head __user *robust_list;

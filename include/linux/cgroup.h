@@ -151,6 +151,8 @@ enum {
 	 * Clone cgroup values when creating a new child cgroup
 	 */
 	CGRP_CLONE_CHILDREN,
+	/* cgroup2 only: "1" was written to cgroup.freeze */
+	CGRP_FREEZE,
 };
 
 struct cgroup {

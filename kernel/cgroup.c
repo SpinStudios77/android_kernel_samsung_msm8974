@@ -27,6 +27,7 @@
  */
 
 #include <linux/cgroup.h>
+#include <linux/freezer.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/errno.h>
@@ -1936,6 +1937,38 @@ EXPORT_SYMBOL_GPL(cgroup_taskset_size);
  * will already exist. If not set, this function might sleep, and can fail with
  * -ENOMEM. Must be called with cgroup_mutex and threadgroup locked.
  */
+/**
+ * cgroup2_freezing - are the tasks of a group supposed to be frozen?
+ * @cgrp: group in the cgroup2 hierarchy
+ *
+ * RETURNS: true if it or one of the groups above it was told to freeze
+ */
+static bool cgroup2_freezing(struct cgroup *cgrp)
+{
+	for (; cgrp; cgrp = cgrp->parent)
+		if (test_bit(CGRP_FREEZE, &cgrp->flags))
+			return true;
+	return false;
+}
+
+/**
+ * cgroup2_freeze_task - freeze a task or let it run
+ * @task: the task
+ * @freeze: true to freeze it
+ */
+static void cgroup2_freeze_task(struct task_struct *task, bool freeze)
+{
+	if (task->cgroup2_freeze == freeze)
+		return;
+	task->cgroup2_freeze = freeze;
+	/* pairs with the barrier of set_current_state() in __refrigerator() */
+	smp_mb();
+	if (freeze)
+		freeze_task(task);
+	else
+		__thaw_task(task);
+}
+
 static void cgroup_task_migrate(struct cgroup *cgrp, struct cgroup *oldcgrp,
 				struct task_struct *tsk, struct css_set *newcg)
 {
@@ -1966,6 +1999,9 @@ static void cgroup_task_migrate(struct cgroup *cgrp, struct cgroup *oldcgrp,
 	 */
 	set_bit(CGRP_RELEASABLE, &oldcgrp->flags);
 	put_css_set(oldcg);
+
+	if (test_bit(ROOT_CGROUP2, &cgrp->root->flags))
+		cgroup2_freeze_task(tsk, cgroup2_freezing(cgrp));
 }
 
 /**
@@ -3846,6 +3882,78 @@ static int cgroup_clone_children_write(struct cgroup *cgrp,
  */
 /* for hysterical raisins, we can't put this on the older files */
 #define CGROUP_FILE_GENERIC_PREFIX "cgroup."
+/**
+ * cgroup2_freeze_tasks - freeze the tasks of a group and those below, or let them run
+ * @cgrp: the group; cgroup_mutex is held, so no group comes or goes
+ */
+static void cgroup2_freeze_tasks(struct cgroup *cgrp)
+{
+	bool freeze = cgroup2_freezing(cgrp);
+	struct cgroup_iter it;
+	struct task_struct *task;
+	struct cgroup *child;
+
+	cgroup_iter_start(cgrp, &it);
+	while ((task = cgroup_iter_next(cgrp, &it)))
+		cgroup2_freeze_task(task, freeze);
+	cgroup_iter_end(cgrp, &it);
+
+	list_for_each_entry(child, &cgrp->children, sibling)
+		cgroup2_freeze_tasks(child);
+}
+
+/**
+ * cgroup2_freeze_read - content of cgroup.freeze
+ * @cgrp: the group
+ * @cft: the file
+ *
+ * RETURNS: 1 if "1" was written, else 0
+ */
+static u64 cgroup2_freeze_read(struct cgroup *cgrp, struct cftype *cft)
+{
+	return test_bit(CGRP_FREEZE, &cgrp->flags);
+}
+
+/**
+ * cgroup2_freeze_write - "1" freezes all tasks of the group, "0" lets them go on
+ * @cgrp: the group
+ * @cft: the file
+ * @val: the number
+ *
+ * The same as in newer kernels, as far as Android needs it: it freezes the apps in the
+ * background. A task stops when it returns to user space, or at once if it sleeps in a
+ * call that may be frozen. Until then it isn't waited for.
+ *
+ * RETURNS: 0 or a negative error
+ */
+static int cgroup2_freeze_write(struct cgroup *cgrp, struct cftype *cft, u64 val)
+{
+	if (val > 1)
+		return -ERANGE;
+	if (!cgroup_lock_live_group(cgrp))
+		return -ENODEV;
+
+	if (val && !test_bit(CGRP_FREEZE, &cgrp->flags)) {
+		/* freezing() has to look at the tasks from now on */
+		atomic_inc(&system_freezing_cnt);
+		set_bit(CGRP_FREEZE, &cgrp->flags);
+		cgroup2_freeze_tasks(cgrp);
+	} else if (!val && test_bit(CGRP_FREEZE, &cgrp->flags)) {
+		clear_bit(CGRP_FREEZE, &cgrp->flags);
+		cgroup2_freeze_tasks(cgrp);
+		atomic_dec(&system_freezing_cnt);
+	}
+
+	cgroup_unlock();
+	return 0;
+}
+
+static struct cftype cft_cgroup2_freeze = {
+	.name = CGROUP_FILE_GENERIC_PREFIX "freeze",
+	.read_u64 = cgroup2_freeze_read,
+	.write_u64 = cgroup2_freeze_write,
+};
+
 static struct cftype files[] = {
 	{
 		.name = "tasks",
@@ -3899,6 +4007,10 @@ static int cgroup_populate_dir(struct cgroup *cgrp)
 
 	if (cgrp == cgrp->top_cgroup) {
 		if ((err = cgroup_add_file(cgrp, NULL, &cft_release_agent)) < 0)
+			return err;
+	} else if (test_bit(ROOT_CGROUP2, &cgrp->root->flags)) {
+		err = cgroup_add_file(cgrp, NULL, &cft_cgroup2_freeze);
+		if (err < 0)
 			return err;
 	}
 
@@ -4280,6 +4392,8 @@ again:
 	raw_spin_unlock(&release_list_lock);
 
 	cgroup_lock_hierarchy(cgrp->root);
+	if (test_and_clear_bit(CGRP_FREEZE, &cgrp->flags))
+		atomic_dec(&system_freezing_cnt);
 	/* delete this cgroup from parent->children */
 	list_del_init(&cgrp->sibling);
 	cgroup_unlock_hierarchy(cgrp->root);
@@ -4778,6 +4892,37 @@ void cgroup_fork(struct task_struct *child)
 	get_css_set(child->cgroups);
 	task_unlock(current);
 	INIT_LIST_HEAD(&child->cg_list);
+	child->cgroup2_freeze = false;	/* see cgroup2_fork() */
+}
+
+/**
+ * cgroup2_fork - freeze a new task if its group is frozen
+ * @child: the task, already visible in its css_set
+ *
+ * cgroup2_freeze_write() marks the group before it goes through the tasks. So either it
+ * finds the new task or the mark is found here.
+ */
+static void cgroup2_fork(struct task_struct *child)
+{
+	struct cg_cgroup_link *link;
+	bool freeze = false;
+
+	if (likely(!atomic_read(&system_freezing_cnt)))
+		return;
+
+	rcu_read_lock();
+	read_lock(&css_set_lock);
+	list_for_each_entry(link, &rcu_dereference(child->cgroups)->cg_links,
+			    cg_link_list) {
+		if (test_bit(ROOT_CGROUP2, &link->cgrp->root->flags)) {
+			freeze = cgroup2_freezing(link->cgrp);
+			break;
+		}
+	}
+	if (freeze)
+		cgroup2_freeze_task(child, true);
+	read_unlock(&css_set_lock);
+	rcu_read_unlock();
 }
 
 /**
@@ -4813,6 +4958,7 @@ void cgroup_post_fork(struct task_struct *child)
 		task_unlock(child);
 		write_unlock(&css_set_lock);
 	}
+	cgroup2_fork(child);
 
 	/*
 	 * Call ss->fork().  This must happen after @child is linked on

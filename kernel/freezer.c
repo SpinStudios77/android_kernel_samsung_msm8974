@@ -42,12 +42,38 @@ bool freezing_slow_path(struct task_struct *p)
 	if (pm_nosig_freezing || cgroup_freezing(p))
 		return true;
 
+#ifdef CONFIG_CGROUPS
+	/* Unlike the others, tasks frozen like this can be killed at any time */
+	if (p->cgroup2_freeze && !(p->flags & PF_KTHREAD) &&
+	    !__fatal_signal_pending(p))
+		return true;
+#endif
+
 	if (pm_freezing && !(p->flags & PF_KTHREAD))
 		return true;
 
 	return false;
 }
 EXPORT_SYMBOL(freezing_slow_path);
+
+/**
+ * frozen_state - how should %current sleep while it is frozen?
+ *
+ * A task that only its cgroup2 group froze has to wake up for SIGKILL: Android
+ * kills frozen apps to get memory back. Once SIGKILL is there the task leaves the
+ * refrigerator, unless the system is being suspended too. It must not sleep
+ * killable then, schedule() would return at once.
+ *
+ * RETURNS: the state for set_current_state()
+ */
+static long frozen_state(void)
+{
+#ifdef CONFIG_CGROUPS
+	if (current->cgroup2_freeze && !fatal_signal_pending(current))
+		return TASK_KILLABLE;
+#endif
+	return TASK_UNINTERRUPTIBLE;
+}
 
 /* Refrigerator is place where frozen processes are stored :-). */
 bool __refrigerator(bool check_kthr_stop)
@@ -60,7 +86,7 @@ bool __refrigerator(bool check_kthr_stop)
 	pr_debug("%s entered refrigerator\n", current->comm);
 
 	for (;;) {
-		set_current_state(TASK_UNINTERRUPTIBLE);
+		set_current_state(frozen_state());
 
 		spin_lock_irq(&freezer_lock);
 		current->flags |= PF_FROZEN;
