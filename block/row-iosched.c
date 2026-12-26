@@ -387,11 +387,13 @@ static inline bool row_low_req_pending(struct row_data *rd)
  */
 static bool row_task_in_background(void)
 {
-	bool ret;
+	bool ret = false;
 
+#ifdef CONFIG_BLK_CGROUP
 	rcu_read_lock();
 	ret = task_blkio_cgroup(current) != &blkio_root_cgroup;
 	rcu_read_unlock();
+#endif
 	return ret;
 }
 
