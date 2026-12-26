@@ -3548,6 +3548,57 @@ int wl_keep_alive_set(struct net_device *dev, char* extra, int total_len)
 	return res;
 }
 
+/*
+ * Times of a search for networks while Bluetooth is connected, in ms: on each channel, on
+ * channels where the phone may only listen, and back on the channel of the own network
+ * before the next one. The normal ones are 40, 130 and whatever the firmware has (45).
+ */
+#define BT_SCAN_ACTIVE_TIME	20
+#define BT_SCAN_PASSIVE_TIME	65
+#define BT_SCAN_HOME_TIME	120
+
+/**
+ * wl_android_set_btcoex_scan - search for networks so that Bluetooth gets its share
+ * @dev: network interface
+ * @bt: true if Bluetooth is connected
+ *
+ * Wi-Fi and Bluetooth share the antenna and the 2.4 GHz band. Android searches each time
+ * the screen is switched on, and music over Bluetooth stuttered then.
+ *
+ * Returns 0 or a negative error.
+ */
+static int wl_android_set_btcoex_scan(struct net_device *dev, bool bt)
+{
+	static int home_time;	/* the normal one, 0 as long as Bluetooth isn't connected */
+	int active = bt ? BT_SCAN_ACTIVE_TIME : DHD_SCAN_ASSOC_ACTIVE_TIME;
+	int passive = bt ? BT_SCAN_PASSIVE_TIME : DHD_SCAN_PASSIVE_TIME;
+	int home = 0, error;
+
+	if (bt) {
+		/* The firmware forgets the times when Wi-Fi is switched off, so set them each time. */
+		error = wldev_ioctl(dev, WLC_GET_SCAN_HOME_TIME, &home, sizeof(home), false);
+		if (error || home <= 0)
+			return error ? error : -EIO;
+		if (home != BT_SCAN_HOME_TIME)
+			home_time = home;
+		home = BT_SCAN_HOME_TIME;
+	} else {
+		if (!home_time)
+			return 0;
+		home = home_time;
+		home_time = 0;
+	}
+
+	error = wldev_ioctl(dev, WLC_SET_SCAN_HOME_TIME, &home, sizeof(home), true);
+	if (!error)
+		error = wldev_ioctl(dev, WLC_SET_SCAN_CHANNEL_TIME, &active, sizeof(active), true);
+	if (!error)
+		error = wldev_ioctl(dev, WLC_SET_SCAN_PASSIVE_TIME, &passive, sizeof(passive), true);
+	if (error)
+		DHD_ERROR(("%s: %d failed, error = %d\n", __FUNCTION__, bt, error));
+	return error;
+}
+
 int wl_android_priv_cmd(struct net_device *net, struct ifreq *ifr, int cmd)
 {
 #define PRIVATE_COMMAND_MAX_LEN	8192
@@ -3710,10 +3761,10 @@ wl_handle_private_cmd(struct net_device *net, char *command, u32 buf_size)
 	}
 #endif /* PKT_FILTER_SUPPORT */
 	else if (strnicmp(command, CMD_BTCOEXSCAN_START, strlen(CMD_BTCOEXSCAN_START)) == 0) {
-		/* TBD: BTCOEXSCAN-START */
+		bytes_written = wl_android_set_btcoex_scan(net, true);
 	}
 	else if (strnicmp(command, CMD_BTCOEXSCAN_STOP, strlen(CMD_BTCOEXSCAN_STOP)) == 0) {
-		/* TBD: BTCOEXSCAN-STOP */
+		bytes_written = wl_android_set_btcoex_scan(net, false);
 	}
 	else if (strnicmp(command, CMD_BTCOEXMODE, strlen(CMD_BTCOEXMODE)) == 0) {
 #ifdef WL_CFG80211
