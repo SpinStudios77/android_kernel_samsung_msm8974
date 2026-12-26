@@ -60,4 +60,6 @@ void msm_hs_set_mctrl(struct uart_port *uport,
 
 struct uart_port * msm_hs_get_port_by_id(int num);
 int msm_hs_get_clock_state(struct uart_port *uport);
+void msm_hs_set_tx_notify(void (*notify)(struct uart_port *uport, bool off));
+void msm_hs_send_pending(struct uart_port *uport);
 #endif

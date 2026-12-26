@@ -1666,10 +1666,26 @@ out:
 		tty_flip_buffer_push(tty);
 }
 
+static void (*msm_hs_tx_notify)(struct uart_port *uport, bool off);
+
+/**
+ * msm_hs_set_tx_notify - be told whenever something is to be sent
+ * @notify: called with the port's lock held and interrupts off, must not
+ *          sleep; off is true if the clock is off, so that nothing is sent
+ *          until someone switches it on and calls msm_hs_send_pending()
+ */
+void msm_hs_set_tx_notify(void (*notify)(struct uart_port *uport, bool off))
+{
+	msm_hs_tx_notify = notify;
+}
+
 /* Enable the transmitter Interrupt */
 static void msm_hs_start_tx_locked(struct uart_port *uport )
 {
 	struct msm_hs_port *msm_uport = UARTDM_TO_MSM(uport);
+
+	if (msm_hs_tx_notify)
+		msm_hs_tx_notify(uport, msm_uport->clk_state != MSM_HS_CLK_ON);
 
 	if (msm_uport->clk_state != MSM_HS_CLK_ON) {
 		MSM_HS_WARN("%s: Failed.Clocks are OFF\n", __func__);
@@ -2321,6 +2337,22 @@ void msm_hs_request_clock_on(struct uart_port *uport)
 	mutex_unlock(&msm_uport->clk_mutex);
 }
 EXPORT_SYMBOL(msm_hs_request_clock_on);
+
+/**
+ * msm_hs_send_pending - send what was written while the clock was off
+ * @uport: port, whose clock is on again
+ */
+void msm_hs_send_pending(struct uart_port *uport)
+{
+	struct msm_hs_port *msm_uport = UARTDM_TO_MSM(uport);
+	unsigned long flags;
+
+	spin_lock_irqsave(&uport->lock, flags);
+	if (msm_uport->clk_state == MSM_HS_CLK_ON && uport->state &&
+	    uport->state->port.tty && !uart_circ_empty(&uport->state->xmit))
+		msm_hs_start_tx_locked(uport);
+	spin_unlock_irqrestore(&uport->lock, flags);
+}
 
 int msm_hs_get_clock_state(struct uart_port *uport)
 {

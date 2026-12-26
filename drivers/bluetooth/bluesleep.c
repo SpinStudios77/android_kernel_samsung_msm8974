@@ -96,10 +96,12 @@ struct bluesleep_info {
 /* work function */
 static void bluesleep_sleep_work(struct work_struct *work);
 static void bluesleep_uart_awake_work(struct work_struct *work);
+static void bluesleep_tx_work(struct work_struct *work);
 
 /* work queue */
 DECLARE_DELAYED_WORK(sleep_workqueue, bluesleep_sleep_work);
 DECLARE_DELAYED_WORK(uart_awake_workqueue, bluesleep_uart_awake_work);
+static DECLARE_DELAYED_WORK(tx_workqueue, bluesleep_tx_work);
 
 /* Macros for handling sleep work */
 #define bluesleep_rx_busy()     schedule_delayed_work(&sleep_workqueue, 0)
@@ -245,6 +247,9 @@ void bluesleep_sleep_wakeup(void)
 		mod_timer(&tx_timer,
 		          jiffies + msecs_to_jiffies(TX_TIMER_INTERVAL * 1000));
 	}
+
+	if (bsi->uport && !test_bit(BT_SUSPEND, &flags))
+		msm_hs_send_pending(bsi->uport);
 }
 
 static void bluesleep_tx_data_wakeup(void)
@@ -400,6 +405,45 @@ static void bluesleep_outgoing_data(void)
 	bluesleep_tx_data_wakeup();
 
 	mutex_unlock(&bluesleep_mutex);
+}
+
+/**
+ * Something was written while the serial line was asleep: wake it up and send
+ * that. Without this it stayed in the buffer until the next write, and after ten
+ * seconds without an answer from the chip Android restarted Bluetooth.
+ * @param work Not used.
+ */
+static void bluesleep_tx_work(struct work_struct *work)
+{
+	struct uart_port *uport = bsi->uport;
+
+	if (!bt_enabled || !uport)
+		return;
+
+	if (test_bit(BT_SUSPEND, &flags)) {
+		schedule_delayed_work(&tx_workqueue, msecs_to_jiffies(20));
+		return;
+	}
+
+	bluesleep_outgoing_data();
+	msm_hs_send_pending(uport);
+}
+
+/**
+ * Called by the serial driver for each write. Android only tells through
+ * btwrite when it thinks that the chip is asleep, so writes have to count as
+ * activity, or the line goes to sleep in between them.
+ * @param uport Serial port, with its lock held.
+ * @param off True if its clock is off.
+ */
+static void bluesleep_tx_notify(struct uart_port *uport, bool off)
+{
+	if (!bt_enabled || uport != bsi->uport)
+		return;
+
+	set_bit(BT_TXDATA, &flags);
+	if (off)
+		schedule_delayed_work(&tx_workqueue, 0);
 }
 
 /**
@@ -1055,6 +1099,8 @@ static int __init bluesleep_init(void)
 	*/
 	set_bit(BT_EXT_WAKE, &flags);
 
+	msm_hs_set_tx_notify(bluesleep_tx_notify);
+
 	return 0;
 
 fail:
@@ -1074,6 +1120,9 @@ fail:
  */
 static void __exit bluesleep_exit(void)
 {
+	msm_hs_set_tx_notify(NULL);
+	cancel_delayed_work_sync(&tx_workqueue);
+
 	if (bsi == NULL)
 		return;
 
