@@ -177,6 +177,13 @@ struct cgroup {
 	struct work_struct release_work;
 
 	/*
+	 * cgroup2 only: how often the content of cgroup.events may have changed,
+	 * and who waits for the next time
+	 */
+	atomic_t events;
+	wait_queue_head_t events_wait;
+
+	/*
 	 * We link our 'sibling' struct into our parent's 'children'.
 	 * Our children link their 'sibling' into our 'children'.
 	 */

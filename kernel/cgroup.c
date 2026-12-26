@@ -413,6 +413,24 @@ static inline void get_css_set(struct css_set *cg)
 	atomic_inc(&cg->refcount);
 }
 
+/**
+ * cgroup2_notify - wake up those who wait for a change of cgroup.events
+ * @cgrp: group that got its first task or lost its last one
+ *
+ * The groups above it may have become populated or empty, too. A group keeps the one
+ * above it alive. css_set_lock is held.
+ */
+static void cgroup2_notify(struct cgroup *cgrp)
+{
+	if (!test_bit(ROOT_CGROUP2, &cgrp->root->flags))
+		return;
+
+	for (; cgrp; cgrp = cgrp->parent) {
+		atomic_inc(&cgrp->events);
+		wake_up_interruptible_all(&cgrp->events_wait);
+	}
+}
+
 static void put_css_set(struct css_set *cg)
 {
 	struct cg_cgroup_link *link;
@@ -447,6 +465,7 @@ static void put_css_set(struct css_set *cg)
 		 */
 		rcu_read_lock();
 		if (atomic_dec_and_test(&cgrp->count)) {
+			cgroup2_notify(cgrp);
 			check_for_release(cgrp);
 			cgroup_wakeup_rmdir_waiter(cgrp);
 		}
@@ -633,7 +652,8 @@ static void link_css_set(struct list_head *tmp_cg_links,
 				cgrp_link_list);
 	link->cg = cg;
 	link->cgrp = cgrp;
-	atomic_inc(&cgrp->count);
+	if (atomic_inc_return(&cgrp->count) == 1)
+		cgroup2_notify(cgrp);
 	list_move(&link->cgrp_link_list, &cgrp->css_sets);
 	/*
 	 * Always add links to the tail of the list so that the list
@@ -840,6 +860,7 @@ static struct backing_dev_info cgroup_backing_dev_info = {
 static int alloc_css_id(struct cgroup_subsys *ss,
 			struct cgroup *parent, struct cgroup *child);
 
+static int cgroup_css_sets_empty(struct cgroup *cgrp);
 static struct inode *cgroup_new_inode(umode_t mode, struct super_block *sb)
 {
 	struct inode *inode = new_inode(sb);
@@ -1410,6 +1431,8 @@ static void init_cgroup_housekeeping(struct cgroup *cgrp)
 {
 	atomic_set(&cgrp->refcnt, 1);
 	INIT_WORK(&cgrp->release_work, cgroup_release_workfn);
+	atomic_set(&cgrp->events, 0);
+	init_waitqueue_head(&cgrp->events_wait);
 	cgroup_bpf_init(cgrp);
 	INIT_LIST_HEAD(&cgrp->sibling);
 	INIT_LIST_HEAD(&cgrp->children);
@@ -3954,6 +3977,155 @@ static struct cftype cft_cgroup2_freeze = {
 	.write_u64 = cgroup2_freeze_write,
 };
 
+/* An open cgroup.events file: its group and the state its reader knows */
+struct cgroup2_events_file {
+	struct cgroup *cgrp;
+	int seen;
+};
+
+/**
+ * cgroup2_populated - does a group or one below it have tasks?
+ * @cgrp: the group; cgroup_mutex is held
+ *
+ * RETURNS: true if so
+ */
+static bool cgroup2_populated(struct cgroup *cgrp)
+{
+	struct cgroup *child;
+
+	if (!cgroup_css_sets_empty(cgrp))
+		return true;
+	list_for_each_entry(child, &cgrp->children, sibling)
+		if (cgroup2_populated(child))
+			return true;
+	return false;
+}
+
+/**
+ * cgroup2_all_frozen - do all tasks of a group and of those below stand still?
+ * @cgrp: the group; cgroup_mutex is held
+ *
+ * RETURNS: true if so
+ */
+static bool cgroup2_all_frozen(struct cgroup *cgrp)
+{
+	struct cgroup_iter it;
+	struct task_struct *task;
+	struct cgroup *child;
+	bool ret = true;
+
+	cgroup_iter_start(cgrp, &it);
+	while ((task = cgroup_iter_next(cgrp, &it)))
+		if (!frozen(task) && !freezer_should_skip(task))
+			ret = false;
+	cgroup_iter_end(cgrp, &it);
+
+	list_for_each_entry(child, &cgrp->children, sibling)
+		if (ret)
+			ret = cgroup2_all_frozen(child);
+	return ret;
+}
+
+/**
+ * cgroup2_events_read - content of cgroup.events
+ * @file: the open file
+ * @buf: where to put it
+ * @count: how much fits
+ * @pos: place in the content
+ *
+ * Android ends an app, waits here until its group is empty and removes the group.
+ * poll() only reports changes of "populated".
+ *
+ * RETURNS: number of bytes, or a negative error
+ */
+static ssize_t cgroup2_events_read(struct file *file, char __user *buf,
+				   size_t count, loff_t *pos)
+{
+	struct cgroup2_events_file *ev = file->private_data;
+	struct cgroup *cgrp = ev->cgrp;
+	char text[32];
+	int len;
+
+	if (!cgroup_lock_live_group(cgrp))
+		return -ENODEV;
+	/* first this: a change while looking has to be reported later */
+	ev->seen = atomic_read(&cgrp->events);
+	smp_rmb();
+	len = scnprintf(text, sizeof(text), "populated %d\nfrozen %d\n",
+			cgroup2_populated(cgrp),
+			cgroup2_freezing(cgrp) && cgroup2_all_frozen(cgrp));
+	cgroup_unlock();
+
+	return simple_read_from_buffer(buf, count, pos, text, len);
+}
+
+/**
+ * cgroup2_events_poll - wait for a change of cgroup.events
+ * @file: the open file
+ * @wait: list of the caller
+ *
+ * RETURNS: POLLPRI and POLLERR if there was one since it was read
+ */
+static unsigned int cgroup2_events_poll(struct file *file, poll_table *wait)
+{
+	struct cgroup2_events_file *ev = file->private_data;
+	unsigned int mask = POLLIN | POLLRDNORM;
+
+	poll_wait(file, &ev->cgrp->events_wait, wait);
+	if (atomic_read(&ev->cgrp->events) != ev->seen)
+		mask |= POLLERR | POLLPRI;
+	return mask;
+}
+
+/**
+ * cgroup2_events_release - cgroup.events is closed
+ * @inode: the file
+ * @file: the open file
+ *
+ * RETURNS: 0
+ */
+static int cgroup2_events_release(struct inode *inode, struct file *file)
+{
+	struct cgroup2_events_file *ev = file->private_data;
+
+	cgroup_put(ev->cgrp);
+	kfree(ev);
+	return 0;
+}
+
+static const struct file_operations cgroup2_events_operations = {
+	.read = cgroup2_events_read,
+	.poll = cgroup2_events_poll,
+	.llseek = generic_file_llseek,
+	.release = cgroup2_events_release,
+};
+
+/**
+ * cgroup2_events_open - cgroup.events is opened
+ * @inode: the file
+ * @file: the open file; keeps the group alive even if it is removed
+ *
+ * RETURNS: 0 or a negative error
+ */
+static int cgroup2_events_open(struct inode *inode, struct file *file)
+{
+	struct cgroup2_events_file *ev = kzalloc(sizeof(*ev), GFP_KERNEL);
+
+	if (!ev)
+		return -ENOMEM;
+	ev->cgrp = __d_cgrp(file->f_dentry->d_parent);
+	cgroup_get(ev->cgrp);
+	file->private_data = ev;
+	file->f_op = &cgroup2_events_operations;
+	return 0;
+}
+
+static struct cftype cft_cgroup2_events = {
+	.name = CGROUP_FILE_GENERIC_PREFIX "events",
+	.open = cgroup2_events_open,
+	.mode = S_IRUGO,
+};
+
 static struct cftype files[] = {
 	{
 		.name = "tasks",
@@ -4010,6 +4182,8 @@ static int cgroup_populate_dir(struct cgroup *cgrp)
 			return err;
 	} else if (test_bit(ROOT_CGROUP2, &cgrp->root->flags)) {
 		err = cgroup_add_file(cgrp, NULL, &cft_cgroup2_freeze);
+		if (err >= 0)
+			err = cgroup_add_file(cgrp, NULL, &cft_cgroup2_events);
 		if (err < 0)
 			return err;
 	}
