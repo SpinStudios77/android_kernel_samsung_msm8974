@@ -1434,6 +1434,16 @@ wl_cfg80211_add_virtual_iface(struct wiphy *wiphy,
 				&cfg->p2p->dev_addr, &cfg->p2p->int_addr);
 		}
 
+		/* An interface that is not for Wi-Fi Direct, such as a hotspot beside
+		 * the connection, needs an address as well. With an empty one the
+		 * firmware makes the interface, but can't find it to remove it.
+		 */
+		if (ETHER_ISNULLADDR(&cfg->p2p->int_addr)) {
+			get_primary_mac(cfg, &primary_mac);
+			wl_cfgp2p_generate_bss_mac(&primary_mac,
+				&cfg->p2p->dev_addr, &cfg->p2p->int_addr);
+		}
+
 		memset(cfg->p2p->vir_ifname, 0, IFNAMSIZ);
 		strncpy(cfg->p2p->vir_ifname, name, IFNAMSIZ - 1);
 
@@ -1629,7 +1639,8 @@ wl_cfg80211_del_virtual_iface(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev)
 		return BCME_ERROR;
 	}
 	if (cfg->p2p_supported) {
-		memcpy(p2p_mac.octet, cfg->p2p->int_addr.octet, ETHER_ADDR_LEN);
+		/* Android may have given the interface another address meanwhile */
+		memcpy(p2p_mac.octet, dev->dev_addr, ETHER_ADDR_LEN);
 
 		/* Clear GO_NEG_PHASE bit to take care of GO-NEG-FAIL cases
 		 */
@@ -1678,6 +1689,11 @@ wl_cfg80211_del_virtual_iface(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev)
 
 			/* delete interface after link down */
 			ret = wl_cfgp2p_ifdel(cfg, &p2p_mac);
+			if (ret == BCME_NOTFOUND &&
+				memcmp(p2p_mac.octet, cfg->p2p->int_addr.octet, ETHER_ADDR_LEN)) {
+				/* The firmware still knows it by the first address */
+				ret = wl_cfgp2p_ifdel(cfg, &cfg->p2p->int_addr);
+			}
 
 			if (ret != BCME_OK) {
 				struct net_device *ndev = bcmcfg_to_prmry_ndev(cfg);
