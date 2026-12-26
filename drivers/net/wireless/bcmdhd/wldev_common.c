@@ -341,6 +341,26 @@ int wldev_set_band(
 	return error;
 }
 
+/*
+ * The country that was asked for last, and what the firmware said about it afterwards. For
+ * many countries that is another revision than the one in the driver's table, so comparing
+ * with the table found a difference every time.
+ */
+static char country_asked[WLC_CNTRY_BUF_SZ];
+static wl_country_t country_got;
+
+/**
+ * wldev_set_country - tell the firmware the country
+ * @dev: network interface
+ * @country_code: two letters
+ * @notify: tell the other parts of the driver
+ * @user_enforced: leave the current network first
+ *
+ * Does nothing if the firmware still has this country, else each repetition by Android
+ * would end the connection.
+ *
+ * Returns 0 or a negative error.
+ */
 int wldev_set_country(
 	struct net_device *dev, char *country_code, bool notify, bool user_enforced)
 {
@@ -359,6 +379,11 @@ int wldev_set_country(
 		WLDEV_ERROR(("%s: get country failed = %d\n", __FUNCTION__, error));
 		return error;
 	}
+
+	if (country_asked[0] && !strncmp(country_asked, country_code, WLC_CNTRY_BUF_SZ) &&
+	    !strncmp(country_got.ccode, cspec_orig.ccode, WLC_CNTRY_BUF_SZ) &&
+	    country_got.rev == cspec_orig.rev)
+		return 0;
 
 	memcpy(cspec_desired.country_abbrev, country_code, WLC_CNTRY_BUF_SZ);
 	memcpy(cspec_desired.ccode, country_code, WLC_CNTRY_BUF_SZ);
@@ -395,6 +420,11 @@ int wldev_set_country(
 			return error;
 		}
 		dhd_bus_country_set(dev, &cspec_desired, notify);
+
+		country_asked[0] = 0;
+		if (wldev_iovar_getbuf(dev, "country", NULL, 0, &country_got,
+				sizeof(country_got), NULL) >= 0)
+			strlcpy(country_asked, country_code, sizeof(country_asked));
 		WLDEV_INFO(("%s: set country for %s as %s rev %d\n",
 			__FUNCTION__, country_code, cspec_desired.ccode, cspec_desired.rev));
 	}
