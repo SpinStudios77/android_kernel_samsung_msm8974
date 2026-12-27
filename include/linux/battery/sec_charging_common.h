@@ -442,6 +442,8 @@ struct sec_battery_platform_data {
 	unsigned int event_waiting_time;
 
 	/* battery swelling */
+	/* false if the device tree has no thresholds for the swelling protection */
+	bool swelling_protection;
 	int swelling_high_temp_block;
 	int swelling_high_temp_recov;
 	int swelling_low_temp_block_1st;

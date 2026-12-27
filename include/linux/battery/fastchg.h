@@ -70,6 +70,12 @@ extern int wireless_charge_level;
 
 extern int failsafe;
 
+/* The mode the charger uses: force_fast_charge, or off while the battery is too warm */
+extern int fast_charge_mode;
+
+/* Uses the currents of the mode now, not only from the next cable on (sec_battery.c) */
+extern void sec_bat_apply_fast_charge(void);
+
 #define FAIL_SAFE_ENABLED 1 /* default */
 #define FAIL_SAFE_DISABLED 0
 

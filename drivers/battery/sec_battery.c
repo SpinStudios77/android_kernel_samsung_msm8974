@@ -10,6 +10,9 @@
  * published by the Free Software Foundation.
  */
 #include <linux/battery/sec_battery.h>
+#ifdef CONFIG_FORCE_FAST_CHARGE
+#include <linux/battery/fastchg.h>
+#endif
 #if defined(CONFIG_SENSORS_QPNP_ADC_VOLTAGE)
 #include <linux/qpnp/qpnp-adc.h>
 #endif
@@ -97,6 +100,9 @@ static struct device_attribute sec_battery_attrs[] = {
 	SEC_BATTERY_ATTR(batt_inbat_voltage),
 	SEC_BATTERY_ATTR(batt_capacity_max),
 	SEC_BATTERY_ATTR(batt_wdt_control),
+	SEC_BATTERY_ATTR(charge_control_start_threshold),
+	SEC_BATTERY_ATTR(charge_control_end_threshold),
+	SEC_BATTERY_ATTR(charging_enabled),
 };
 #if defined(CONFIG_QPNP_BMS)
 static char *pm_batt_supplied_to[] = {
@@ -285,6 +291,10 @@ static int sec_bat_set_charge(
 		psy_do_property(battery->pdata->charger_name, set,
 		POWER_SUPPLY_PROP_ONLINE, val);
 	}
+#else
+	/* The MAX77803 is switched by the type of the cable, without one it stops charging */
+	psy_do_property(battery->pdata->charger_name, set,
+		POWER_SUPPLY_PROP_ONLINE, val);
 #endif
 
 	/* check topoff current */
@@ -1461,8 +1471,9 @@ static bool sec_bat_temperature_check(
 					battery->stop_timer = true;
 			}
 #if defined(CONFIG_BATTERY_SWELLING)
-			if ((temp_value >= battery->pdata->swelling_high_temp_recov) ||
-				(temp_value <= battery->pdata->swelling_low_temp_recov_2nd)) {
+			if (battery->pdata->swelling_protection &&
+				((temp_value >= battery->pdata->swelling_high_temp_recov) ||
+				(temp_value <= battery->pdata->swelling_low_temp_recov_2nd))) {
 				pr_info("%s: swelling mode start. stop charging\n", __func__);
 				battery->swelling_mode = SWELLING_MODE_CHARGING;
 				battery->swelling_full_check_cnt = 0;
@@ -2591,6 +2602,133 @@ static void sec_bat_calculate_safety_time(struct sec_battery_info *battery)
 	pr_debug("%s : REMAIN_TIME(%ld) CAL_REMAIN_TIME(%ld)\n", __func__, battery->expired_time, battery->cal_safety_time);
 }
 
+/**
+ * sec_bat_check_again() - Look at the battery now and not at the next interval
+ * @battery: the battery
+ */
+static void sec_bat_check_again(struct sec_battery_info *battery)
+{
+	wake_lock(&battery->monitor_wake_lock);
+	cancel_delayed_work(&battery->monitor_work);
+	queue_delayed_work(battery->monitor_wqueue, &battery->monitor_work, 0);
+}
+
+/**
+ * sec_bat_cable_can_charge() - Is there a cable that charges the battery?
+ * @battery: the battery
+ *
+ * Return: true if there is
+ */
+static bool sec_bat_cable_can_charge(struct sec_battery_info *battery)
+{
+	return battery->cable_type != POWER_SUPPLY_TYPE_BATTERY &&
+		battery->cable_type != POWER_SUPPLY_TYPE_OTG &&
+		!battery->slate_mode;
+}
+
+/**
+ * sec_bat_charge_limit_check() - Hold the battery below the limit of the user
+ * @battery: the battery
+ *
+ * Above the end threshold, or if the user has paused charging, only the charger
+ * of the battery stops: the phone runs from the cable. Charging goes on at the
+ * start threshold. While it's stopped, the driver sees the battery as
+ * discharging, because it would switch the charger on again by itself for a
+ * battery that is healthy and not charging.
+ */
+static void sec_bat_charge_limit_check(struct sec_battery_info *battery)
+{
+	int end = battery->charge_end_threshold;
+	int start = min(battery->charge_start_threshold, end - 1);
+	bool stop;
+
+	if (!sec_bat_cable_can_charge(battery)) {
+		battery->charge_limited = false;
+		return;
+	}
+
+	stop = battery->charge_inhibited || (end < 100 &&
+		(int)battery->capacity >= (battery->charge_limited ? start + 1 : end));
+
+	/* If the temperature or the voltage is wrong, their checks have stopped it already */
+	if (stop && (!battery->charge_limited ||
+		(battery->status != POWER_SUPPLY_STATUS_DISCHARGING &&
+		battery->health == POWER_SUPPLY_HEALTH_GOOD))) {
+		pr_info("%s: stop at %d%%, limit %d%%%s\n", __func__, battery->capacity,
+			end, battery->charge_inhibited ? ", paused" : "");
+		battery->charge_limited = true;
+		battery->charging_mode = SEC_BATTERY_CHARGING_NONE;
+		battery->is_recharging = false;
+		sec_bat_set_charging_status(battery, POWER_SUPPLY_STATUS_DISCHARGING);
+		sec_bat_set_charge(battery, false);
+	} else if (!stop && battery->charge_limited &&
+		battery->health == POWER_SUPPLY_HEALTH_GOOD) {
+		pr_info("%s: go on at %d%%\n", __func__, battery->capacity);
+		battery->charge_limited = false;
+		battery->charging_mode = SEC_BATTERY_CHARGING_1ST;
+		sec_bat_set_charging_status(battery, POWER_SUPPLY_STATUS_CHARGING);
+		if (battery->siop_level != 100)
+			battery->stop_timer = true;
+		sec_bat_set_charge(battery, true);
+	}
+}
+
+#ifdef CONFIG_FORCE_FAST_CHARGE
+/* The battery whose current the fast mode changes */
+static struct sec_battery_info *fast_charge_battery;
+/* The mode or one of its levels has been written */
+static bool fast_charge_changed;
+
+/**
+ * sec_bat_apply_fast_charge() - Use the currents of the fast mode now
+ *
+ * Without this, a change would only count from the next cable on.
+ */
+void sec_bat_apply_fast_charge(void)
+{
+	fast_charge_changed = true;
+	if (fast_charge_battery)
+		sec_bat_check_again(fast_charge_battery);
+}
+
+/**
+ * sec_bat_fast_charge_check() - Give the charger the currents for the mode
+ * @battery: the battery
+ *
+ * If the battery gets warmer than 42 degrees, it's charged with the normal
+ * currents until it has cooled down to 39.
+ */
+static void sec_bat_fast_charge_check(struct sec_battery_info *battery)
+{
+	static int applied = FAST_CHARGE_DISABLED;
+	int mode;
+
+	if (battery->temperature >= 420)
+		battery->fast_charge_hot = true;
+	else if (battery->temperature <= 390)
+		battery->fast_charge_hot = false;
+
+	mode = battery->fast_charge_hot ? FAST_CHARGE_DISABLED : force_fast_charge;
+	if (mode == applied && !fast_charge_changed)
+		return;
+	fast_charge_changed = false;
+
+	if (mode != applied)
+		pr_info("%s: mode %d -> %d, %d.%d degrees\n", __func__, applied, mode,
+			battery->temperature / 10, battery->temperature % 10);
+	applied = mode;
+	fast_charge_mode = mode;
+	if (sec_bat_cable_can_charge(battery) &&
+		battery->status == POWER_SUPPLY_STATUS_CHARGING && !battery->charging_block) {
+		union power_supply_propval val;
+
+		val.intval = battery->cable_type;
+		psy_do_property(battery->pdata->charger_name, set,
+			POWER_SUPPLY_PROP_ONLINE, val);
+	}
+}
+#endif /* CONFIG_FORCE_FAST_CHARGE */
+
 static void sec_bat_monitor_work(
 				struct work_struct *work)
 {
@@ -2652,8 +2790,10 @@ static void sec_bat_monitor_work(
 
 	/* 5. full charging check */
 #if defined(CONFIG_BATTERY_SWELLING)
-	sec_bat_swelling_check(battery, battery->temperature);
-	set_swelling_current(battery);
+	if (battery->pdata->swelling_protection) {
+		sec_bat_swelling_check(battery, battery->temperature);
+		set_swelling_current(battery);
+	}
 
 	if (battery->swelling_mode && !battery->charging_block)
 		sec_bat_swelling_fullcharged_check(battery);
@@ -2709,6 +2849,11 @@ continue_monitor:
 			sec_bat_set_charge(battery, true);
 		}
 	}
+	if (!battery->store_mode)
+		sec_bat_charge_limit_check(battery);
+#ifdef CONFIG_FORCE_FAST_CHARGE
+	sec_bat_fast_charge_check(battery);
+#endif
 	power_supply_changed(&battery->psy_bat);
 
 skip_monitor:
@@ -3290,6 +3435,18 @@ ssize_t sec_bat_show_attrs(struct device *dev,
 			i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
 				battery->wdt_kick_disable);
 		break;
+	case CHARGE_CONTROL_START_THRESHOLD:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			battery->charge_start_threshold);
+		break;
+	case CHARGE_CONTROL_END_THRESHOLD:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			battery->charge_end_threshold);
+		break;
+	case CHARGING_ENABLED:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			!battery->charge_inhibited);
+		break;
 	default:
 		i = -EINVAL;
 	}
@@ -3737,6 +3894,27 @@ ssize_t sec_bat_store_attrs(
 			ret = count;
 		}
 		break;
+	case CHARGE_CONTROL_START_THRESHOLD:
+		if (sscanf(buf, "%10d\n", &x) == 1 && x >= 0 && x <= 100) {
+			battery->charge_start_threshold = x;
+			sec_bat_check_again(battery);
+			ret = count;
+		}
+		break;
+	case CHARGE_CONTROL_END_THRESHOLD:
+		if (sscanf(buf, "%10d\n", &x) == 1 && x > 0 && x <= 100) {
+			battery->charge_end_threshold = x;
+			sec_bat_check_again(battery);
+			ret = count;
+		}
+		break;
+	case CHARGING_ENABLED:
+		if (sscanf(buf, "%10d\n", &x) == 1 && (x == 0 || x == 1)) {
+			battery->charge_inhibited = !x;
+			sec_bat_check_again(battery);
+			ret = count;
+		}
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -3975,6 +4153,10 @@ static int sec_bat_get_property(struct power_supply *psy,
 			} else
 #endif
 				val->intval = battery->status;
+			/* The cable is there and runs the phone, only the battery isn't charged */
+			if (battery->charge_limited &&
+				battery->status == POWER_SUPPLY_STATUS_DISCHARGING)
+				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		}
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
@@ -4850,8 +5032,12 @@ static int sec_bat_parse_dt(struct device *dev,
 	ret = of_property_read_u32(np, "battery,swelling_high_temp_block",
 			&temp);
 	pdata->swelling_high_temp_block = (int)temp;
+	/* Without thresholds, all of them would get the same leftover number and every
+	 * temperature would be too hot or too cold.
+	 */
+	pdata->swelling_protection = !ret;
 	if (ret)
-		pr_info("%s: swelling high temp block is Empty\n", __func__);
+		pr_info("%s: swelling high temp block is Empty, protection is off\n", __func__);
 
 	ret = of_property_read_u32(np, "battery,swelling_high_temp_recov",
 			&temp);
@@ -5158,6 +5344,14 @@ static int __devinit sec_battery_probe(struct platform_device *pdev)
 	battery->factory_mode = false;
 	battery->store_mode = false;
 	battery->slate_mode = false;
+	battery->charge_start_threshold = 0;
+	battery->charge_end_threshold = 100;
+	battery->charge_inhibited = false;
+	battery->charge_limited = false;
+	battery->fast_charge_hot = false;
+#ifdef CONFIG_FORCE_FAST_CHARGE
+	fast_charge_battery = battery;
+#endif
 	battery->is_hc_usb = false;
 
 	battery->safety_timer_set = true;

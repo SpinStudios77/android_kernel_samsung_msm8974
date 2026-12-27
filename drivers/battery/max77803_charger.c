@@ -1035,29 +1035,32 @@ static int sec_chg_set_property(struct power_supply *psy,
 					charger->pdata->charging_current
 					[charger->cable_type].fast_charging_current;
 #ifdef CONFIG_FORCE_FAST_CHARGE
-			if (force_fast_charge == FAST_CHARGE_FORCE_AC) {
-				// use default fast charge current settings
-				switch(charger->cable_type) {
+			if (fast_charge_mode == FAST_CHARGE_FORCE_AC) {
+				/* Never less than normal. The charger lowers the current by itself
+				 * if the voltage of the cable drops.
+				 */
+				switch (charger->cable_type) {
+				case POWER_SUPPLY_TYPE_MAINS:
+				case POWER_SUPPLY_TYPE_CARDOCK:
+					/* what Samsung's own charger can deliver */
+					charger->charging_current_max =
+						max(charger->charging_current_max, AC_CHARGE_2000);
+					charger->charging_current = MAX_CHARGE_LEVEL;
+					break;
 				case POWER_SUPPLY_TYPE_USB:
 				case POWER_SUPPLY_TYPE_USB_DCP:
 				case POWER_SUPPLY_TYPE_USB_CDP:
 				case POWER_SUPPLY_TYPE_USB_ACA:
-				case POWER_SUPPLY_TYPE_CARDOCK:
-				case POWER_SUPPLY_TYPE_OTG:
-					// these are USB connections, apply 1.2A for all of them
-					charger->charging_current_max = USB_CHARGE_1200;
-					charger->charging_current = USB_CHARGE_1200;
-					break;
-				case POWER_SUPPLY_TYPE_WIRELESS:
-					// this is a wireless charging connection, apply 1.2A
-					charger->charging_current_max = WIRELESS_CHARGE_1200;
-					charger->charging_current = WIRELESS_CHARGE_1200;
+					charger->charging_current_max =
+						max(charger->charging_current_max, USB_CHARGE_1200);
+					charger->charging_current =
+						max(charger->charging_current, AC_CHARGE_1500);
 					break;
 				default:
-					// don't do anything for any other kind of connections and don't touch when type is unknown
+					/* Wireless chargers get hot, and the others have fixed limits */
 					break;
 				}
-			} else if (force_fast_charge == FAST_CHARGE_FORCE_CUSTOM_MA) {
+			} else if (fast_charge_mode == FAST_CHARGE_FORCE_CUSTOM_MA) {
 				// use user defined fast charge current settings
 				switch(charger->cable_type) {
 				case POWER_SUPPLY_TYPE_USB:
@@ -1210,6 +1213,10 @@ static int sec_chg_set_property(struct power_supply *psy,
 	/* val->intval : float voltage in mV (battery swelling protection) */
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		max77803_set_float_voltage(charger, val->intval);
+		break;
+	/* val->intval : 0 pauses charging, 1 goes on if a cable allows it */
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+		max77803_set_charger_state(charger, val->intval && charger->is_charging);
 		break;
 	default:
 		return -EINVAL;

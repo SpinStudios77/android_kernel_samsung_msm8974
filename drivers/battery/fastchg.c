@@ -71,6 +71,7 @@ int force_fast_charge = FAST_CHARGE_DISABLED;		/* Forced fast charge disabled by
 int ac_charge_level = AC_CHARGE_1800;			/* Default AC charge level to 1800mA/h      */
 int usb_charge_level = USB_CHARGE_460;			/* Default USB charge level to 460mA/h      */
 int wireless_charge_level = WIRELESS_CHARGE_650;	/* Default Wireless charge level to 650mA/h */
+int fast_charge_mode = FAST_CHARGE_DISABLED;		/* The mode in use, see sec_bat_fast_charge_check() */
 int failsafe = FAIL_SAFE_ENABLED;			/* Allow only values in list by default     */
 
 /* sysfs interface for "force_fast_charge" */
@@ -90,6 +91,7 @@ static ssize_t force_fast_charge_store(struct kobject *kobj, struct kobj_attribu
 	case FAST_CHARGE_FORCE_AC:
 	case FAST_CHARGE_FORCE_CUSTOM_MA:
 		force_fast_charge = new_force_fast_charge;
+		sec_bat_apply_fast_charge();
 		return count;
 	default:
 		return -EINVAL;
@@ -114,6 +116,7 @@ static ssize_t ac_charge_level_store(struct kobject *kobj, struct kobj_attribute
 
 	if (failsafe == FAIL_SAFE_DISABLED && new_ac_charge_level <= MAX_CHARGE_LEVEL) {
 		ac_charge_level = new_ac_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	}
 
@@ -131,6 +134,7 @@ static ssize_t ac_charge_level_store(struct kobject *kobj, struct kobj_attribute
 	case AC_CHARGE_2000:
 	case AC_CHARGE_2100:
 		ac_charge_level = new_ac_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	default:
 		return -EINVAL;
@@ -155,6 +159,7 @@ static ssize_t usb_charge_level_store(struct kobject *kobj, struct kobj_attribut
 
 	if (failsafe == FAIL_SAFE_DISABLED && new_usb_charge_level <= MAX_CHARGE_LEVEL) {
 		usb_charge_level = new_usb_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	}
 
@@ -169,6 +174,7 @@ static ssize_t usb_charge_level_store(struct kobject *kobj, struct kobj_attribut
 	case USB_CHARGE_1100:
 	case USB_CHARGE_1200:
 		usb_charge_level = new_usb_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	default:
 		return -EINVAL;
@@ -193,6 +199,7 @@ static ssize_t wireless_charge_level_store(struct kobject *kobj, struct kobj_att
 
 	if (failsafe == FAIL_SAFE_DISABLED && new_wireless_charge_level <= MAX_CHARGE_LEVEL) {
 		wireless_charge_level = new_wireless_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	}
 
@@ -204,6 +211,7 @@ static ssize_t wireless_charge_level_store(struct kobject *kobj, struct kobj_att
 	case WIRELESS_CHARGE_1100:
 	case WIRELESS_CHARGE_1200:
 		wireless_charge_level = new_wireless_charge_level;
+		sec_bat_apply_fast_charge();
 		return count;
 	default:
 		return -EINVAL;

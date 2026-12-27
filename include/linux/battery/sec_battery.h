@@ -212,6 +212,13 @@ struct sec_battery_info {
 	int test_mode;
 	bool factory_mode;
 	bool store_mode;
+
+	/* charge limit: stop at the end threshold, go on at the start threshold (%) */
+	int charge_start_threshold;
+	int charge_end_threshold;
+	bool charge_inhibited;	/* the user has paused charging */
+	bool charge_limited;	/* one of both has stopped it */
+	bool fast_charge_hot;	/* too warm for the fast mode */
 	bool slate_mode;
 
 	/* MTBF test for CMCC */
@@ -336,6 +343,9 @@ enum {
 	BATT_INBAT_VOLTAGE,
 	BATT_CAPACITY_MAX,
 	BATT_WDT_CONTROL,
+	CHARGE_CONTROL_START_THRESHOLD,
+	CHARGE_CONTROL_END_THRESHOLD,
+	CHARGING_ENABLED,
 };
 
 enum {
