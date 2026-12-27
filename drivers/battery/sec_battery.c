@@ -1255,6 +1255,58 @@ skip_swelling_chek:
 	dev_dbg(battery->dev, "%s end\n", __func__);
 }
 
+/* A battery this hot (0.1 degrees) is only charged to this voltage (mV) */
+static int hot_temperature = 450;
+module_param(hot_temperature, int, 0644);
+static int hot_voltage = 4200;
+module_param(hot_voltage, int, 0644);
+
+/**
+ * sec_bat_hot_voltage_check() - Charge a hot battery to a lower voltage
+ * @battery: the battery
+ *
+ * Heat and a high voltage together wear a battery out the fastest and can make
+ * it swell. This is for phones without thresholds for the swelling protection in
+ * their device tree. The normal voltage comes back when it is 4 degrees cooler.
+ */
+static void sec_bat_hot_voltage_check(struct sec_battery_info *battery)
+{
+	union power_supply_propval val = {0, };
+	int voltage;
+
+	if (battery->cable_type == POWER_SUPPLY_TYPE_BATTERY)
+		return;
+
+	if (battery->temperature >= hot_temperature)
+		battery->charge_hot = true;
+	else if (battery->temperature <= hot_temperature - 40)
+		battery->charge_hot = false;
+
+	voltage = battery->charge_hot ? hot_voltage :
+		battery->pdata->swelling_normal_float_voltage;
+	psy_do_property(battery->pdata->charger_name, get,
+		POWER_SUPPLY_PROP_VOLTAGE_MAX, val);
+	if (val.intval == voltage)
+		return;
+
+	pr_info("%s: %d.%d degrees, charge to %d instead of %d mV\n", __func__,
+		battery->temperature / 10, (int)abs(battery->temperature % 10),
+		voltage, val.intval);
+	val.intval = voltage;
+	psy_do_property(battery->pdata->charger_name, set,
+		POWER_SUPPLY_PROP_VOLTAGE_MAX, val);
+
+	/* The charger may have finished at the lower voltage, let it begin again */
+	if (!battery->charge_hot && !battery->charging_block) {
+		val.intval = 0;
+		psy_do_property(battery->pdata->charger_name, set,
+			POWER_SUPPLY_PROP_CHARGING_ENABLED, val);
+		val.intval = 1;
+		psy_do_property(battery->pdata->charger_name, set,
+			POWER_SUPPLY_PROP_CHARGING_ENABLED, val);
+	}
+}
+
 static void set_swelling_current(struct sec_battery_info *battery)
 {
 	int charging_current = battery->pdata->charging_current[battery->cable_type].fast_charging_current;
@@ -2793,6 +2845,8 @@ static void sec_bat_monitor_work(
 	if (battery->pdata->swelling_protection) {
 		sec_bat_swelling_check(battery, battery->temperature);
 		set_swelling_current(battery);
+	} else {
+		sec_bat_hot_voltage_check(battery);
 	}
 
 	if (battery->swelling_mode && !battery->charging_block)
@@ -5026,8 +5080,9 @@ static int sec_bat_parse_dt(struct device *dev,
 #if defined(CONFIG_BATTERY_SWELLING)
 	ret = of_property_read_u32(np, "battery,chg_float_voltage",
 			(unsigned int *)&pdata->swelling_normal_float_voltage);
+	/* It was 0 without this, and the charger kept the lower voltage for hot batteries */
 	if (ret)
-		pr_info("%s: chg_float_voltage is Empty\n", __func__);
+		pdata->swelling_normal_float_voltage = pdata->chg_float_voltage;
 
 	ret = of_property_read_u32(np, "battery,swelling_high_temp_block",
 			&temp);
@@ -5349,6 +5404,7 @@ static int __devinit sec_battery_probe(struct platform_device *pdev)
 	battery->charge_inhibited = false;
 	battery->charge_limited = false;
 	battery->fast_charge_hot = false;
+	battery->charge_hot = false;
 #ifdef CONFIG_FORCE_FAST_CHARGE
 	fast_charge_battery = battery;
 #endif

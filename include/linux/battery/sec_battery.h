@@ -219,6 +219,7 @@ struct sec_battery_info {
 	bool charge_inhibited;	/* the user has paused charging */
 	bool charge_limited;	/* one of both has stopped it */
 	bool fast_charge_hot;	/* too warm for the fast mode */
+	bool charge_hot;	/* too hot for the full voltage */
 	bool slate_mode;
 
 	/* MTBF test for CMCC */
