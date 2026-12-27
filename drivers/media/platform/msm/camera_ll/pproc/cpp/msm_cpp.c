@@ -694,6 +694,42 @@ static void msm_cpp_boot_hw(struct cpp_device *cpp_dev)
 }
 #endif
 
+/**
+ * msm_cpp_drop_frames() - forget the frames that the hardware has not finished
+ * @cpp_dev: the CPP; the caller holds its mutex, and either no frame can finish now (interrupt freed, tasklet killed) or none is running
+ *
+ * Stops their timers, frees them and starts again with the first timer. A timer that has expired already may still have its work queued: that finds
+ * no frame and does nothing.
+ */
+static void msm_cpp_drop_frames(struct cpp_device *cpp_dev)
+{
+	struct msm_device_queue *queue = &cpp_dev->processing_q;
+	struct msm_queue_cmd *frame_qcmd;
+	struct msm_cpp_frame_info_t *frame;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cpp_timers); i++) {
+		if (cpp_timers[i].used)
+			del_timer_sync(&cpp_timers[i].cpp_timer);
+		cpp_timers[i].used = 0;
+		cpp_timers[i].data.processed_frame = NULL;
+	}
+
+	while (queue->len) {
+		frame_qcmd = msm_dequeue(queue, list_frame);
+		if (!frame_qcmd)
+			break;
+		frame = frame_qcmd->command;
+		kfree(frame_qcmd);
+		if (frame)
+			kfree(frame->cpp_cmd_msg);
+		kfree(frame);
+	}
+
+	del_timer_idx = 0;
+	set_timer_idx = 0;
+}
+
 static int cpp_init_hardware(struct cpp_device *cpp_dev)
 {
 	int rc = 0;
@@ -860,6 +896,7 @@ static void cpp_release_hardware(struct cpp_device *cpp_dev)
 		tasklet_kill(&cpp_dev->cpp_tasklet);
 		atomic_set(&cpp_dev->irq_cnt, 0);
 	}
+	msm_cpp_drop_frames(cpp_dev);
 	msm_cpp_delete_buff_queue(cpp_dev);
 	iounmap(cpp_dev->base);
 	iounmap(cpp_dev->vbif_base);
@@ -1092,8 +1129,9 @@ static int cpp_close_node(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		pr_err("%s: DEBUG_R1: 0x%x\n", __func__,
 			msm_camera_io_r(cpp_dev->cpp_hw_base + 0x8C));
 		msm_camera_io_w(0x0, cpp_dev->base + MSM_CPP_MICRO_CLKEN_CTL);
-		cpp_deinit_mem(cpp_dev);
+		/* This still unmaps buffers with the ION client, which cpp_deinit_mem() destroys. */
 		cpp_release_hardware(cpp_dev);
+		cpp_deinit_mem(cpp_dev);
 		cpp_dev->state = CPP_STATE_OFF;
 	}
 
@@ -1215,8 +1253,7 @@ static void msm_cpp_do_timeout_work(struct work_struct *work)
 {
 	int ret;
 	uint32_t i = 0;
-	struct msm_cpp_frame_info_t *this_frame =
-		cpp_timers[del_timer_idx].data.processed_frame;
+	struct msm_cpp_frame_info_t *this_frame;
 	struct msm_cpp_frame_info_t *second_frame = NULL;
 	struct msm_queue_cmd *frame_qcmd = NULL;
 	struct msm_cpp_frame_info_t *processed_frame = NULL;
@@ -1224,18 +1261,22 @@ static void msm_cpp_do_timeout_work(struct work_struct *work)
 
 	mutex_lock(&cpp_timers[0].data.cpp_dev->mutex);
 
+	/*
+	 * Only now: the late frame may have been finished or dropped, and freed, while this waited for the mutex. Then the timers are none of our
+	 * business either: whoever took the frame has set their indices already. If there is another frame, its timer still runs.
+	 */
+	this_frame = cpp_timers[del_timer_idx].data.processed_frame;
 	pr_err("cpp_timer_callback called idx:%d. (jiffies=%lu)\n",
 		del_timer_idx, jiffies);
+	if (!work || !this_frame || timer_pending(&cpp_timers[del_timer_idx].cpp_timer)) {
+		pr_err("no late frame left for timer %d\n", del_timer_idx);
+		mutex_unlock(&cpp_timers[0].data.cpp_dev->mutex);
+		return;
+	}
+
 	cpp_timers[del_timer_idx].used = 0;
 	cpp_timers[del_timer_idx].data.processed_frame = NULL;
 	del_timer_idx = 1 - del_timer_idx;
-
-	if (!work || !this_frame) {
-		pr_err("Invalid work:%p, this_frame:%p, del_idx:%d\n",
-			work, this_frame, del_timer_idx);
-			mutex_unlock(&cpp_timers[0].data.cpp_dev->mutex);
-		return;
-	}
 
 
 	/* If cpp_dev state is off we can safely clear the pending frame or
@@ -1948,10 +1989,12 @@ long msm_cpp_subdev_ioctl(struct v4l2_subdev *sd,
 	case MSM_SD_SHUTDOWN: {
 		msm_cpp_empty_list_eventdata(&cpp_dev->eventData_q);
 		mutex_unlock(&cpp_dev->mutex);
-		while (cpp_dev->cpp_open_cnt != 0)
-			cpp_close_node(sd, NULL);
-		rc = 0;
-		break;
+		while (cpp_dev->cpp_open_cnt != 0) {
+			if (cpp_close_node(sd, NULL))
+				break;
+		}
+		/* The mutex is free already. */
+		return 0;
 	}
 	}
 	mutex_unlock(&cpp_dev->mutex);
