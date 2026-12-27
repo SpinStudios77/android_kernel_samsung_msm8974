@@ -82,6 +82,11 @@ s32 dhd_cfg80211_set_p2p_info(struct bcm_cfg80211 *cfg, int val)
 	dhd_pub_t *dhd =  (dhd_pub_t *)(cfg->pub);
 	dhd->op_mode |= val;
 	WL_ERR(("Set : op_mode=0x%04x\n", dhd->op_mode));
+#ifdef PKT_FILTER_SUPPORT
+	/* As a group owner we need the broadcasts of the others, also if the screen is off already */
+	if (val & DHD_FLAG_P2P_GO_MODE)
+		dhd_enable_packet_filter(0, dhd);
+#endif /* PKT_FILTER_SUPPORT */
 #ifdef ARP_OFFLOAD_SUPPORT
 	if (dhd->arp_version == 1) {
 		/* IF P2P is enabled, disable arpoe */
@@ -98,6 +103,11 @@ s32 dhd_cfg80211_clean_p2p_info(struct bcm_cfg80211 *cfg)
 	dhd_pub_t *dhd =  (dhd_pub_t *)(cfg->pub);
 	dhd->op_mode &= ~(DHD_FLAG_P2P_GC_MODE | DHD_FLAG_P2P_GO_MODE);
 	WL_ERR(("Clean : op_mode=0x%04x\n", dhd->op_mode));
+#ifdef PKT_FILTER_SUPPORT
+	/* Save power again if the screen is off */
+	if (dhd->early_suspended)
+		dhd_enable_packet_filter(1, dhd);
+#endif /* PKT_FILTER_SUPPORT */
 
 #ifdef ARP_OFFLOAD_SUPPORT
 	if (dhd->arp_version == 1) {

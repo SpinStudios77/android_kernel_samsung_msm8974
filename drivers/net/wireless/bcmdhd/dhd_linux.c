@@ -955,6 +955,13 @@ void dhd_enable_packet_filter(int value, dhd_pub_t *dhd)
 	DHD_TRACE(("%s: enter, value = %d\n", __FUNCTION__, value));
 	/* 1 - Enable packet filter, only allow unicast packet to send up */
 	/* 0 - Disable packet filter */
+
+	/* The filter works for all interfaces. The devices on a hotspot or in a group of ours ask
+	 * for their address and for the way out with broadcasts, so let everything through.
+	 */
+	if (value && (dhd->op_mode & (DHD_FLAG_P2P_GO_MODE | DHD_FLAG_HOSTAP_MODE)))
+		return;
+
 	if (dhd_pkt_filter_enable && (!value ||
 	    (dhd_support_sta_mode(dhd) && !dhd->dhcp_in_progress)))
 	    {
