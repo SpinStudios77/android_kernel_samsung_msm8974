@@ -5832,6 +5832,18 @@ static int dhd_inetaddr_notifier_call(struct notifier_block *this,
 	}
 #endif /* LINUX_VERSION_CODE */
 
+#ifdef WL_CFG80211
+	/* If the firmware knows our IP address, it answers ARP requests for it on its own, with the
+	 * hardware address that the interface had when it was created. Android gives a hotspot
+	 * another one afterwards, so its devices would send everything to an address that nobody
+	 * has. Don't tell the firmware, then the requests come to Linux.
+	 */
+	if (event == NETDEV_UP && ifa->ifa_dev->dev->ieee80211_ptr &&
+		(ifa->ifa_dev->dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
+		ifa->ifa_dev->dev->ieee80211_ptr->iftype == NL80211_IFTYPE_P2P_GO))
+		return NOTIFY_DONE;
+#endif /* WL_CFG80211 */
+
 	dhd = *(dhd_info_t **)netdev_priv(ifa->ifa_dev->dev);
 	if (!dhd)
 		return NOTIFY_DONE;
