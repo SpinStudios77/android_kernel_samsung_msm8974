@@ -1215,7 +1215,12 @@ repeat:
 	__issue_discard_cmd(sbi, true);
 	__wait_discard_cmd(sbi, true);
 
-	congestion_wait(BLK_RW_SYNC, HZ/50);
+	/*
+	 * This used to be congestion_wait(), which comes back whenever the queue for reads isn't full any more: 800 times per second while apps
+	 * were opened. While the device is busy nothing can be discarded, so look again later. kthread_stop() ends the pause.
+	 */
+	if (atomic_read(&dcc->discard_cmd_cnt))
+		schedule_timeout_interruptible(is_idle(sbi) ? HZ / 50 : HZ / 2);
 
 	wait_event_interruptible(*q, kthread_should_stop() ||
 				atomic_read(&dcc->discard_cmd_cnt));
