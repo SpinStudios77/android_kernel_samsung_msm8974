@@ -131,24 +131,24 @@ static void msm_enqueue(struct msm_device_queue *queue,
 	spin_unlock_irqrestore(&queue->lock, flags);
 }
 
+/**
+ * msm_cpp_empty_list_eventdata() - throw away the messages about finished frames that nobody has fetched
+ * @queue: eventData_q
+ *
+ * The frames belong to the messages: whoever fetches one frees both.
+ */
 static void msm_cpp_empty_list_eventdata(struct msm_device_queue *queue)
 {
-	unsigned long flags;
-    struct msm_queue_cmd *qcmd = NULL;
-    if (!queue)
-        return;
+	struct msm_queue_cmd *qcmd;
+	struct msm_cpp_frame_info_t *frame;
 
-	spin_lock_irqsave(&queue->lock, flags);
-	while (!list_empty(&queue->list)) {
-		queue->len--;
-		qcmd = list_first_entry(&queue->list,
-		struct msm_queue_cmd, list_eventdata);
-		list_del_init(&qcmd->list_eventdata);
-        kfree(qcmd);
+	while ((qcmd = msm_dequeue(queue, list_eventdata))) {
+		frame = qcmd->command;
+		if (frame)
+			kfree(frame->cpp_cmd_msg);
+		kfree(frame);
+		kfree(qcmd);
 	}
-	spin_unlock_irqrestore(&queue->lock, flags);
-
-	return;
 }
 
 
@@ -695,11 +695,14 @@ static void msm_cpp_boot_hw(struct cpp_device *cpp_dev)
 #endif
 
 /**
- * msm_cpp_drop_frames() - forget the frames that the hardware has not finished
- * @cpp_dev: the CPP; the caller holds its mutex, and either no frame can finish now (interrupt freed, tasklet killed) or none is running
+ * msm_cpp_drop_frames() - forget all frames, finished or not
+ * @cpp_dev: the CPP; the caller holds its mutex, and no frame can finish now (interrupt freed, tasklet killed)
  *
- * Stops their timers, frees them and starts again with the first timer. A timer that has expired already may still have its work queued: that finds
- * no frame and does nothing.
+ * Stops the timers of those that the hardware has not finished, frees them and starts again with the first timer. A timer that has expired already may
+ * still have its work queued: that finds no frame and does nothing.
+ *
+ * Also throws away the messages about finished frames. When the camera daemon dies, the CPP goes on until its interrupt is freed. The next daemon got
+ * the messages about these frames, with pointers of the dead one in them, and crashed as well, and left frames for the one after that.
  */
 static void msm_cpp_drop_frames(struct cpp_device *cpp_dev)
 {
@@ -728,6 +731,13 @@ static void msm_cpp_drop_frames(struct cpp_device *cpp_dev)
 
 	del_timer_idx = 0;
 	set_timer_idx = 0;
+
+	msm_cpp_empty_list_eventdata(&cpp_dev->eventData_q);
+
+	INIT_LIST_HEAD(&cpp_dev->tasklet_q);
+	for (i = 0; i < MSM_CPP_TASKLETQ_SIZE; i++)
+		cpp_dev->tasklet_queue_cmd[i].cmd_used = 0;
+	cpp_dev->taskletq_idx = 0;
 }
 
 static int cpp_init_hardware(struct cpp_device *cpp_dev)
@@ -2141,6 +2151,10 @@ static int __devinit cpp_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, &cpp_dev->msm_sd.sd);
 	mutex_init(&cpp_dev->mutex);
 	spin_lock_init(&cpp_dev->tasklet_lock);
+	/* cpp_release_hardware() below empties them already. */
+	msm_queue_init(&cpp_dev->eventData_q, "eventdata");
+	msm_queue_init(&cpp_dev->processing_q, "frame");
+	INIT_LIST_HEAD(&cpp_dev->tasklet_q);
 
 	if (pdev->dev.of_node)
 		of_property_read_u32((&pdev->dev)->of_node,
@@ -2237,9 +2251,6 @@ static int __devinit cpp_probe(struct platform_device *pdev)
 	cpp_dev->state = CPP_STATE_OFF;
 	msm_cpp_enable_debugfs(cpp_dev);
 
-	msm_queue_init(&cpp_dev->eventData_q, "eventdata");
-	msm_queue_init(&cpp_dev->processing_q, "frame");
-	INIT_LIST_HEAD(&cpp_dev->tasklet_q);
 	tasklet_init(&cpp_dev->cpp_tasklet, msm_cpp_do_tasklet,
 		(unsigned long)cpp_dev);
 	cpp_dev->timer_wq = create_workqueue("msm_cpp_workqueue");
