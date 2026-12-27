@@ -1796,12 +1796,34 @@ static unsigned int current_ldi_fps_otp=0;
 unsigned int current_change_ldi_fps=0;
 static int mipi_samsung_read_nv_mem(struct mdss_panel_data *pdata, struct dsi_cmd *nv_read_cmds, char *buffer);
 
+#define PANEL_HZ_FACTORY	60	/* the panel's own value, tuned to 60.3 Hz by the sensor of the S Pen */
+#define PANEL_HZ_MIN		57
+#define PANEL_HZ_MAX		68	/* a picture needs 13.9 ms on the way to the panel */
+#define PANEL_HZ_STEP		195	/* mHz for one step of the register, a lower value is faster */
+static int panel_hz = PANEL_HZ_FACTORY;
+static unsigned int panel_hz_reg, panel_hz_mhz;	/* a value of the register and the rate that was measured with it */
+
+/**
+ * ldi_fps() - tune the panel to the rate the S Pen's sensor works best with
+ * @input_fps:	what the sensor measured, in mHz
+ *
+ * If the user chose another rate, the measurement is only noted.
+ *
+ * Return: 1 if there is nothing more to do, 0 if the panel can't be tuned now
+ */
 int ldi_fps(unsigned int input_fps)
 {
 	int dest_fps_delta;
 	const int proper_fps = 60300;
 
 	pr_info("%s: input_fps=%d\n", __func__, input_fps);
+
+	if (input_fps >= 55000 && input_fps <= 72000 && current_ldi_fps) {
+		panel_hz_reg = current_ldi_fps;
+		panel_hz_mhz = input_fps;
+	}
+	if (panel_hz != PANEL_HZ_FACTORY)
+		return 1;
 
 	if((msd.manufacture_id & 0xFF) <= 0x01) {
 		pr_err("%s:LDI EVT0 Not Support. Skip!! \n",__func__);
@@ -1839,24 +1861,19 @@ int ldi_fps(unsigned int input_fps)
 }
 EXPORT_SYMBOL(ldi_fps);
 
-#define PANEL_HZ_FACTORY	60	/* the value the factory measured for this panel gives 60.3 Hz */
-#define PANEL_HZ_MIN		57
-#define PANEL_HZ_MAX		70	/* a picture needs 13.9 ms on the way to the panel */
-static int panel_hz = PANEL_HZ_FACTORY;
-
 /**
  * panel_hz_value() - value for the panel's clock
  * @hz:	refresh rate
  *
- * One step is about 0.2 Hz, see ldi_fps(). The register has 7 bits.
- *
- * Return: value of the register
+ * Return: value of the register, which has 7 bits
  */
 static unsigned int panel_hz_value(int hz)
 {
+	int reg = panel_hz_reg ? panel_hz_reg : current_ldi_fps_otp, mhz = panel_hz_reg ? panel_hz_mhz : 60000;
+
 	if (hz == PANEL_HZ_FACTORY)
 		return current_ldi_fps_otp;
-	return clamp_t(int, (int)current_ldi_fps_otp + (hz * 1000 - 60300) / 200, 0x35, 0x7f);
+	return clamp_t(int, reg - DIV_ROUND_CLOSEST(hz * 1000 - mhz, PANEL_HZ_STEP), 0x10, 0x55);
 }
 
 /**
@@ -1876,10 +1893,10 @@ static void panel_hz_apply(void)
 	pr_info("%s: %d Hz, register 0x%x, factory 0x%x\n", __func__, panel_hz, current_ldi_fps, current_ldi_fps_otp);
 }
 
-/** panel_hz_show() - refresh_rate: wanted rate, value of the register now and from the factory. Return: length of the text */
+/** panel_hz_show() - refresh_rate: wanted rate, register now and from the factory, last measurement (register, mHz). Return: length of the text */
 static ssize_t panel_hz_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d 0x%x 0x%x\n", panel_hz, current_ldi_fps, current_ldi_fps_otp);
+	return snprintf(buf, PAGE_SIZE, "%d 0x%x 0x%x 0x%x %u\n", panel_hz, current_ldi_fps, current_ldi_fps_otp, panel_hz_reg, panel_hz_mhz);
 }
 
 /** panel_hz_store() - refresh_rate: 60 is the factory's setting, others are at the user's own risk. Return: @size or an error */
