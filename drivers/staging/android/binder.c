@@ -341,13 +341,12 @@ struct binder_proc {
 	size_t buffer_size;
 	uint32_t buffer_free;
 	struct list_head todo;
-	wait_queue_head_t wait;
+	struct list_head waiting_threads;	/* threads that wait for work of the process */
 	struct binder_stats stats;
 	struct list_head delivered_death;
 	int max_threads;
 	int requested_threads;
 	int requested_threads_started;
-	int ready_threads;
 	long default_priority;
 	struct dentry *debugfs_entry;
 	struct binder_context *context;
@@ -369,6 +368,7 @@ enum {
 struct binder_thread {
 	struct binder_proc *proc;
 	struct rb_node rb_node;
+	struct list_head waiting_thread_node;	/* in proc->waiting_threads */
 	int pid;
 	int looper;
 	struct binder_transaction *transaction_stack;
@@ -692,6 +692,132 @@ out_unlock:
 	return -EBADF;
 }
 
+
+/**
+ * binder_available_for_proc_work() - can a thread take work of its process?
+ * @thread:	the thread
+ *
+ * Return: true if it isn't in a transaction and has no work of its own
+ */
+static bool binder_available_for_proc_work(struct binder_thread *thread)
+{
+	return !thread->transaction_stack && list_empty(&thread->todo);
+}
+
+/**
+ * binder_has_work() - is there something for a thread to do?
+ * @thread:		the thread
+ * @do_proc_work:	whether work of the process counts, too
+ *
+ * Return: true if so
+ */
+static bool binder_has_work(struct binder_thread *thread, bool do_proc_work)
+{
+	return !list_empty(&thread->todo) || thread->return_error != BR_OK ||
+		(thread->looper & BINDER_LOOPER_STATE_NEED_RETURN) ||
+		(do_proc_work && !list_empty(&thread->proc->todo));
+}
+
+/**
+ * binder_select_thread() - pick a thread that waits for work of the process
+ * @proc:	the process
+ *
+ * It is taken off the list, so whoever comes next gets another one. The one that began to wait last is first: its data are still in the cache.
+ *
+ * Return: the thread, NULL if all are busy, or use poll
+ */
+static struct binder_thread *binder_select_thread(struct binder_proc *proc)
+{
+	struct binder_thread *thread;
+
+	if (list_empty(&proc->waiting_threads))
+		return NULL;
+	thread = list_first_entry(&proc->waiting_threads, struct binder_thread, waiting_thread_node);
+	list_del_init(&thread->waiting_thread_node);
+	return thread;
+}
+
+/**
+ * binder_wakeup_thread() - wake a thread for new work
+ * @proc:	the process
+ * @thread:	from binder_select_thread(); NULL: wake those that poll, they aren't on the list
+ * @sync:	the caller is going to sleep soon
+ */
+static void binder_wakeup_thread(struct binder_proc *proc, struct binder_thread *thread, bool sync)
+{
+	struct rb_node *n;
+
+	if (thread) {
+		if (sync)
+			wake_up_interruptible_sync(&thread->wait);
+		else
+			wake_up_interruptible(&thread->wait);
+		return;
+	}
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if ((thread->looper & BINDER_LOOPER_STATE_POLL) && binder_available_for_proc_work(thread)) {
+			if (sync)
+				wake_up_interruptible_sync(&thread->wait);
+			else
+				wake_up_interruptible(&thread->wait);
+		}
+	}
+}
+
+/**
+ * binder_wakeup_proc() - there is new work for a process
+ * @proc:	the process
+ */
+static void binder_wakeup_proc(struct binder_proc *proc)
+{
+	binder_wakeup_thread(proc, binder_select_thread(proc), false);
+}
+
+/**
+ * binder_wait_for_work() - sleep until there is something to do
+ * @thread:		the calling thread
+ * @do_proc_work:	whether it takes work of its process
+ *
+ * The lock is held, but given up while sleeping.
+ *
+ * Return: 0, -ERESTARTSYS if a signal came
+ */
+static int binder_wait_for_work(struct binder_thread *thread, bool do_proc_work)
+{
+	struct binder_proc *proc = thread->proc;
+	DEFINE_WAIT(wait);
+	int ret = 0;
+
+	freezer_do_not_count();
+	for (;;) {
+		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE);
+		if (binder_has_work(thread, do_proc_work))
+			break;
+		if (do_proc_work)
+			list_add(&thread->waiting_thread_node, &proc->waiting_threads);
+		binder_unlock(__func__);
+		schedule();
+		binder_lock(__func__);
+		list_del_init(&thread->waiting_thread_node);
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+	}
+	finish_wait(&thread->wait, &wait);
+
+	/* freezer_count(), but that may freeze, so not with the lock held */
+	current->flags &= ~PF_FREEZER_SKIP;
+	smp_mb();
+	if (unlikely(freezing(current))) {
+		binder_unlock(__func__);
+		try_to_freeze();
+		binder_lock(__func__);
+	}
+	return ret;
+}
 
 static void binder_set_nice(long nice)
 {
@@ -1309,7 +1435,7 @@ static int binder_dec_node(struct binder_node *node, int strong, int internal)
 	if (node->proc && (node->has_strong_ref || node->has_weak_ref)) {
 		if (list_empty(&node->work.entry)) {
 			list_add_tail(&node->work.entry, &node->proc->todo);
-			wake_up_interruptible(&node->proc->wait);
+			binder_wakeup_proc(node->proc);
 		}
 	} else {
 		if (hlist_empty(&node->refs) && !node->local_strong_refs &&
@@ -2169,8 +2295,6 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_proc *target_proc;
 	struct binder_thread *target_thread = NULL;
 	struct binder_node *target_node = NULL;
-	struct list_head *target_list;
-	wait_queue_head_t *target_wait;
 	struct binder_transaction *in_reply_to = NULL;
 	struct binder_transaction_log_entry *e;
 	uint32_t return_error;
@@ -2289,14 +2413,8 @@ static void binder_transaction(struct binder_proc *proc,
 		}
 		target_proc->async_recv = true;
 	}
-	if (target_thread) {
+	if (target_thread)
 		e->to_thread = target_thread->pid;
-		target_list = &target_thread->todo;
-		target_wait = &target_thread->wait;
-	} else {
-		target_list = &target_proc->todo;
-		target_wait = &target_proc->wait;
-	}
 	e->to_proc = target_proc->pid;
 
 	/* TODO: reuse incoming transaction for reply */
@@ -2557,34 +2675,42 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_bad_object_type;
 		}
 	}
+	t->work.type = BINDER_WORK_TRANSACTION;
+	tcomplete->type = BINDER_WORK_TRANSACTION_COMPLETE;
 	if (reply) {
 		BUG_ON(t->buffer->async_transaction != 0);
 		binder_pop_transaction(target_thread, in_reply_to);
-	} else if (!(t->flags & TF_ONE_WAY)) {
-		BUG_ON(t->buffer->async_transaction != 0);
-		t->need_reply = 1;
-		t->from_parent = thread->transaction_stack;
-		thread->transaction_stack = t;
+		list_add_tail(&t->work.entry, &target_thread->todo);
+		list_add_tail(&tcomplete->entry, &thread->todo);
+		wake_up_interruptible_sync(&target_thread->wait);
 	} else {
+		bool pending_async = false;
+
 		BUG_ON(target_node == NULL);
-		BUG_ON(t->buffer->async_transaction != 1);
-		if (target_node->has_async_transaction) {
-			target_list = &target_node->async_todo;
-			target_wait = NULL;
-		} else
-			target_node->has_async_transaction = 1;
-	}
-	t->work.type = BINDER_WORK_TRANSACTION;
-	list_add_tail(&t->work.entry, target_list);
-	tcomplete->type = BINDER_WORK_TRANSACTION_COMPLETE;
-	list_add_tail(&tcomplete->entry, &thread->todo);
-	if (target_wait) {
-		if (reply || !(t->flags & TF_ONE_WAY)) {
-			wake_up_interruptible_sync(target_wait);
+		if (!(t->flags & TF_ONE_WAY)) {
+			BUG_ON(t->buffer->async_transaction != 0);
+			t->need_reply = 1;
+			t->from_parent = thread->transaction_stack;
+			thread->transaction_stack = t;
+		} else {
+			BUG_ON(t->buffer->async_transaction != 1);
+			if (target_node->has_async_transaction)
+				pending_async = true;
+			else
+				target_node->has_async_transaction = 1;
 		}
-		else {
-			wake_up_interruptible(target_wait);
-		}
+
+		if (!target_thread && !pending_async)
+			target_thread = binder_select_thread(target_proc);
+		if (target_thread)
+			list_add_tail(&t->work.entry, &target_thread->todo);
+		else if (pending_async)
+			list_add_tail(&t->work.entry, &target_node->async_todo);
+		else
+			list_add_tail(&t->work.entry, &target_proc->todo);
+		list_add_tail(&tcomplete->entry, &thread->todo);
+		if (!pending_async)
+			binder_wakeup_thread(target_proc, target_thread, !(t->flags & TF_ONE_WAY));
 	}
 	return;
 
@@ -2808,7 +2934,7 @@ static int binder_thread_write(struct binder_proc *proc,
 					buffer->target_node->has_async_transaction = 0;
 				else {
 					list_move_tail(buffer->target_node->async_todo.next, &thread->proc->todo);
-					wake_up_interruptible(&thread->proc->wait);
+					binder_wakeup_proc(thread->proc);
 				}
 			}
 			trace_binder_transaction_buffer_release(buffer);
@@ -2931,7 +3057,7 @@ static int binder_thread_write(struct binder_proc *proc,
 					/* Not to this thread: it may be the one that waits for the notice. */
 					ref->death->work.type = BINDER_WORK_DEAD_BINDER;
 					list_add_tail(&ref->death->work.entry, &proc->todo);
-					wake_up_interruptible(&proc->wait);
+					binder_wakeup_proc(proc);
 				}
 			} else {
 				if (ref->death == NULL) {
@@ -2953,7 +3079,7 @@ static int binder_thread_write(struct binder_proc *proc,
 						list_add_tail(&death->work.entry, &thread->todo);
 					} else {
 						list_add_tail(&death->work.entry, &proc->todo);
-						wake_up_interruptible(&proc->wait);
+						binder_wakeup_proc(proc);
 					}
 				} else {
 					BUG_ON(death->work.type != BINDER_WORK_DEAD_BINDER);
@@ -2994,7 +3120,7 @@ static int binder_thread_write(struct binder_proc *proc,
 					list_add_tail(&death->work.entry, &thread->todo);
 				} else {
 					list_add_tail(&death->work.entry, &proc->todo);
-					wake_up_interruptible(&proc->wait);
+					binder_wakeup_proc(proc);
 				}
 			}
 		} break;
@@ -3021,19 +3147,6 @@ static void binder_stat_br(struct binder_proc *proc,
 	}
 }
 
-static int binder_has_proc_work(struct binder_proc *proc,
-				struct binder_thread *thread)
-{
-	return !list_empty(&proc->todo) ||
-		(thread->looper & BINDER_LOOPER_STATE_NEED_RETURN);
-}
-
-static int binder_has_thread_work(struct binder_thread *thread)
-{
-	return !list_empty(&thread->todo) || thread->return_error != BR_OK ||
-		(thread->looper & BINDER_LOOPER_STATE_NEED_RETURN);
-}
-
 static int binder_thread_read(struct binder_proc *proc,
 			      struct binder_thread *thread,
 			      binder_uintptr_t binder_buffer, size_t size,
@@ -3053,8 +3166,7 @@ static int binder_thread_read(struct binder_proc *proc,
 	}
 
 retry:
-	wait_for_proc_work = thread->transaction_stack == NULL &&
-				list_empty(&thread->todo);
+	wait_for_proc_work = binder_available_for_proc_work(thread);
 
 	if (thread->return_error != BR_OK && ptr < end) {
 		if (thread->return_error2 != BR_OK) {
@@ -3076,10 +3188,6 @@ retry:
 
 
 	thread->looper |= BINDER_LOOPER_STATE_WAITING;
-	if (wait_for_proc_work)
-		proc->ready_threads++;
-
-	binder_unlock(__func__);
 
 	trace_binder_wait_for_work(wait_for_proc_work,
 				   !!thread->transaction_stack,
@@ -3089,27 +3197,21 @@ retry:
 					BINDER_LOOPER_STATE_ENTERED))) {
 			binder_user_error("%d:%d ERROR: Thread waiting for process work before calling BC_REGISTER_LOOPER or BC_ENTER_LOOPER (state %x)\n",
 				proc->pid, thread->pid, thread->looper);
-			wait_event_interruptible(binder_user_error_wait,
-						 binder_stop_on_user_error < 2);
+			if (binder_stop_on_user_error >= 2) {
+				binder_unlock(__func__);
+				wait_event_interruptible(binder_user_error_wait,
+							 binder_stop_on_user_error < 2);
+				binder_lock(__func__);
+			}
 		}
 		binder_set_nice(proc->default_priority);
-		if (non_block) {
-			if (!binder_has_proc_work(proc, thread))
-				ret = -EAGAIN;
-		} else
-			ret = wait_event_freezable_exclusive(proc->wait, binder_has_proc_work(proc, thread));
-	} else {
-		if (non_block) {
-			if (!binder_has_thread_work(thread))
-				ret = -EAGAIN;
-		} else
-			ret = wait_event_freezable(thread->wait, binder_has_thread_work(thread));
 	}
+	if (non_block) {
+		if (!binder_has_work(thread, wait_for_proc_work))
+			ret = -EAGAIN;
+	} else
+		ret = binder_wait_for_work(thread, wait_for_proc_work);
 
-	binder_lock(__func__);
-
-	if (wait_for_proc_work)
-		proc->ready_threads--;
 	thread->looper &= ~BINDER_LOOPER_STATE_WAITING;
 
 	if (ret)
@@ -3346,7 +3448,7 @@ retry:
 done:
 
 	*consumed = ptr - buffer;
-	if (proc->requested_threads + proc->ready_threads == 0 &&
+	if (proc->requested_threads == 0 && list_empty(&proc->waiting_threads) &&
 	    proc->requested_threads_started < proc->max_threads &&
 	    (thread->looper & (BINDER_LOOPER_STATE_REGISTERED |
 	     BINDER_LOOPER_STATE_ENTERED)) /* the user-space code fails to */
@@ -3437,6 +3539,7 @@ static struct binder_thread *binder_get_thread(struct binder_proc *proc)
 		thread->proc = proc;
 		thread->pid = current->pid;
 		init_waitqueue_head(&thread->wait);
+		INIT_LIST_HEAD(&thread->waiting_thread_node);
 		INIT_LIST_HEAD(&thread->todo);
 		rb_link_node(&thread->rb_node, parent, p);
 		rb_insert_color(&thread->rb_node, &proc->threads);
@@ -3517,24 +3620,13 @@ static unsigned int binder_poll(struct file *filp,
 	}
 	thread->looper |= BINDER_LOOPER_STATE_POLL;
 
-	wait_for_proc_work = thread->transaction_stack == NULL &&
-		list_empty(&thread->todo) && thread->return_error == BR_OK;
+	wait_for_proc_work = binder_available_for_proc_work(thread);
 
 	binder_unlock(__func__);
 
-	if (wait_for_proc_work) {
-		if (binder_has_proc_work(proc, thread))
-			return POLLIN;
-		poll_wait(filp, &proc->wait, wait);
-		if (binder_has_proc_work(proc, thread))
-			return POLLIN;
-	} else {
-		if (binder_has_thread_work(thread))
-			return POLLIN;
-		poll_wait(filp, &thread->wait, wait);
-		if (binder_has_thread_work(thread))
-			return POLLIN;
-	}
+	poll_wait(filp, &thread->wait, wait);
+	if (binder_has_work(thread, wait_for_proc_work))
+		return POLLIN;
 	return 0;
 }
 
@@ -3764,7 +3856,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			ret = binder_thread_read(proc, thread, bwr.read_buffer, bwr.read_size, &bwr.read_consumed, filp->f_flags & O_NONBLOCK);
 			trace_binder_read_done(ret);
 			if (!list_empty(&proc->todo))
-				wake_up_interruptible(&proc->wait);
+				binder_wakeup_proc(proc);
 			if (ret < 0) {
 				if (binder_copy_to_user(ubuf, &bwr, sizeof(bwr)))
 					ret = -EFAULT;
@@ -4050,7 +4142,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->tsk = current->group_leader;
 	eproc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
-	init_waitqueue_head(&proc->wait);
+	INIT_LIST_HEAD(&proc->waiting_threads);
 	proc->default_priority = task_nice(current);
 	INIT_LIST_HEAD(&proc->buffers);
 	binder_dev = container_of(filp->private_data, struct binder_device,
@@ -4105,12 +4197,11 @@ static void binder_deferred_flush(struct binder_proc *proc)
 		struct binder_thread *thread = rb_entry(n, struct binder_thread, rb_node);
 
 		thread->looper |= BINDER_LOOPER_STATE_NEED_RETURN;
-		if (thread->looper & BINDER_LOOPER_STATE_WAITING) {
+		if (thread->looper & (BINDER_LOOPER_STATE_WAITING | BINDER_LOOPER_STATE_POLL)) {
 			wake_up_interruptible(&thread->wait);
 			wake_count++;
 		}
 	}
-	wake_up_interruptible_all(&proc->wait);
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
 		     "binder_flush: %d woke %d threads\n", proc->pid,
@@ -4189,7 +4280,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 					if (list_empty(&ref->death->work.entry)) {
 						ref->death->work.type = BINDER_WORK_DEAD_BINDER;
 						list_add_tail(&ref->death->work.entry, &ref->proc->todo);
-						wake_up_interruptible(&ref->proc->wait);
+						binder_wakeup_proc(ref->proc);
 					} else
 						BUG();
 				}
@@ -4614,8 +4705,11 @@ static void print_binder_proc_stats(struct seq_file *m,
 {
 	struct binder_work *w;
 	struct rb_node *n;
-	int count, strong, weak;
+	int count, strong, weak, waiting = 0;
+	struct list_head *pos;
 
+	list_for_each(pos, &proc->waiting_threads)
+		waiting++;
 	seq_printf(m, "proc %d\n", proc->pid);
 	seq_printf(m, "context %s\n", proc->context->name);
 	count = 0;
@@ -4626,7 +4720,7 @@ static void print_binder_proc_stats(struct seq_file *m,
 			"  ready threads %d\n"
 			"  free async space %zd\n", proc->requested_threads,
 			proc->requested_threads_started, proc->max_threads,
-			proc->ready_threads, proc->free_async_space);
+			waiting, proc->free_async_space);
 	count = 0;
 	for (n = rb_first(&proc->nodes); n != NULL; n = rb_next(n))
 		count++;
