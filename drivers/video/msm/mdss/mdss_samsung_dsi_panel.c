@@ -1838,6 +1838,64 @@ int ldi_fps(unsigned int input_fps)
 	return 1;
 }
 EXPORT_SYMBOL(ldi_fps);
+
+#define PANEL_HZ_FACTORY	60	/* the value the factory measured for this panel gives 60.3 Hz */
+#define PANEL_HZ_MIN		57
+#define PANEL_HZ_MAX		70	/* a picture needs 13.9 ms on the way to the panel */
+static int panel_hz = PANEL_HZ_FACTORY;
+
+/**
+ * panel_hz_value() - value for the panel's clock
+ * @hz:	refresh rate
+ *
+ * One step is about 0.2 Hz, see ldi_fps(). The register has 7 bits.
+ *
+ * Return: value of the register
+ */
+static unsigned int panel_hz_value(int hz)
+{
+	if (hz == PANEL_HZ_FACTORY)
+		return current_ldi_fps_otp;
+	return clamp_t(int, (int)current_ldi_fps_otp + (hz * 1000 - 60300) / 200, 0x35, 0x7f);
+}
+
+/**
+ * panel_hz_apply() - send the wanted refresh rate to the panel
+ *
+ * The panel has to be on. It forgets the value when it is reset.
+ */
+static void panel_hz_apply(void)
+{
+	if (!current_ldi_fps_otp || (msd.manufacture_id & 0xFF) <= 0x01)
+		return;
+	current_ldi_fps = panel_hz_value(panel_hz);
+	write_ldi_fps_cmds.cmd_desc[1].payload[1] = current_ldi_fps;
+	mipi_samsung_disp_send_cmd(PANEL_MTP_ENABLE, true);
+	mipi_samsung_disp_send_cmd(PANEL_LDI_FPS_CHANGE, true);
+	mipi_samsung_disp_send_cmd(PANEL_MTP_DISABLE, true);
+	pr_info("%s: %d Hz, register 0x%x, factory 0x%x\n", __func__, panel_hz, current_ldi_fps, current_ldi_fps_otp);
+}
+
+/** panel_hz_show() - refresh_rate: wanted rate, value of the register now and from the factory. Return: length of the text */
+static ssize_t panel_hz_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d 0x%x 0x%x\n", panel_hz, current_ldi_fps, current_ldi_fps_otp);
+}
+
+/** panel_hz_store() - refresh_rate: 60 is the factory's setting, others are at the user's own risk. Return: @size or an error */
+static ssize_t panel_hz_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t size)
+{
+	int hz;
+
+	if (kstrtoint(buf, 0, &hz) || hz < PANEL_HZ_MIN || hz > PANEL_HZ_MAX)
+		return -EINVAL;
+	panel_hz = hz;
+	if (msd.mfd && msd.mfd->resume_state == MIPI_RESUME_STATE)
+		panel_hz_apply();
+	return size;
+}
+
+static DEVICE_ATTR(refresh_rate, S_IRUGO | S_IWUSR | S_IWGRP, panel_hz_show, panel_hz_store);
 #endif
 
 static int atoi(const char *name)
@@ -3138,6 +3196,11 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 		pr_info("%s: doze resume, panel already on\n", __func__);
 	else
 		mipi_samsung_disp_send_cmd(PANEL_READY_TO_ON, true);
+
+#ifdef LDI_FPS_CHANGE
+	if (panel_hz != PANEL_HZ_FACTORY)
+		panel_hz_apply();
+#endif
 
 	/* Recovery Mode : Set some default brightness */
 	if (msd.dstat.recovery_boot_mode) {
@@ -4569,6 +4632,9 @@ static struct attribute *panel_sysfs_attributes[] = {
 #endif
 #if defined(FORCE_500CD)
 	&dev_attr_force_500cd.attr,
+#endif
+#ifdef LDI_FPS_CHANGE
+	&dev_attr_refresh_rate.attr,
 #endif
 #if defined(octa_manufacture_date)
 	&dev_attr_manufacture_date.attr,
