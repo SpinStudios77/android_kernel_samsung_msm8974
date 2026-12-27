@@ -20,6 +20,7 @@
 #include <asm/cacheflush.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
+#include <linux/ftrace_event.h>	/* before get_user() is poisoned below; the trace points need it */
 #include <linux/freezer.h>
 #include <linux/fs.h>
 #include <linux/list.h>
@@ -404,6 +405,154 @@ struct binder_transaction {
 static void
 binder_defer_work(struct binder_proc *proc, enum binder_deferred_state defer);
 
+/**
+ * binder_lock() - take the global lock
+ * @tag:	who, for the trace
+ *
+ * Preemption stays off until binder_unlock(). Otherwise the scheduler can take the CPU away from a thread, for example one of an app in the
+ * background, that holds the lock, and everybody else waits until it runs again: up to 25 ms, seen in SurfaceFlinger and system_server.
+ *
+ * With the lock held, everything that may sleep has to go through binder_sleep_begin() and binder_sleep_end(), or through one of the functions
+ * below that do it.
+ */
+static inline void binder_lock(const char *tag)
+{
+	trace_binder_lock(tag);
+	mutex_lock(&binder_main_lock);
+	preempt_disable();
+	trace_binder_locked(tag);
+}
+
+/**
+ * binder_unlock() - give back the global lock
+ * @tag:	who, for the trace
+ */
+static inline void binder_unlock(const char *tag)
+{
+	trace_binder_unlock(tag);
+	mutex_unlock(&binder_main_lock);
+	preempt_enable();
+}
+
+/**
+ * binder_lock_show() - take the global lock to print a lot, with preemption on
+ * @tag:	who, for the trace
+ */
+static void binder_lock_show(const char *tag)
+{
+	trace_binder_lock(tag);
+	mutex_lock(&binder_main_lock);
+	trace_binder_locked(tag);
+}
+
+/**
+ * binder_unlock_show() - give back the global lock after binder_lock_show()
+ * @tag:	who, for the trace
+ */
+static void binder_unlock_show(const char *tag)
+{
+	trace_binder_unlock(tag);
+	mutex_unlock(&binder_main_lock);
+}
+
+/**
+ * binder_sleep_begin() - allow sleeping while the lock is held
+ *
+ * If somebody else is waiting for this CPU already, that has to wait until the lock is free: no reschedule here.
+ */
+static inline void binder_sleep_begin(void)
+{
+	preempt_enable_no_resched();
+}
+
+/**
+ * binder_sleep_end() - no sleeping any more, after binder_sleep_begin()
+ */
+static inline void binder_sleep_end(void)
+{
+	preempt_disable();
+}
+
+/**
+ * binder_kzalloc() - kzalloc() with the lock held
+ * @size:	in bytes
+ *
+ * Return: the memory, NULL if there is none
+ */
+static void *binder_kzalloc(size_t size)
+{
+	void *mem = kzalloc(size, GFP_NOWAIT | __GFP_NOWARN);
+
+	if (unlikely(!mem)) {
+		binder_sleep_begin();
+		mem = kzalloc(size, GFP_KERNEL);
+		binder_sleep_end();
+	}
+	return mem;
+}
+
+/* More than this is copied with preemption on: it would take too long. */
+#define BINDER_ATOMIC_COPY_MAX (32 * 1024)
+
+/**
+ * binder_copy_from_user() - copy_from_user() with the lock held
+ * @to:		where to
+ * @from:	where from, in the memory of the calling process
+ * @n:		bytes
+ *
+ * Tries it without sleeping first. That fails if one of the pages isn't there.
+ *
+ * Return: 0, or how many bytes could not be copied
+ */
+static unsigned long binder_copy_from_user(void *to, const void __user *from,
+					   unsigned long n)
+{
+	if (likely(n <= BINDER_ATOMIC_COPY_MAX) && access_ok(VERIFY_READ, from, n) &&
+	    likely(!__copy_from_user_inatomic(to, from, n)))
+		return 0;
+
+	binder_sleep_begin();
+	n = copy_from_user(to, from, n);
+	binder_sleep_end();
+	return n;
+}
+
+/**
+ * binder_copy_to_user() - copy_to_user() with the lock held
+ * @to:		where to, in the memory of the calling process
+ * @from:	where from
+ * @n:		bytes
+ *
+ * Return: 0, or how many bytes could not be copied
+ */
+static unsigned long binder_copy_to_user(void __user *to, const void *from,
+					 unsigned long n)
+{
+	if (likely(n <= BINDER_ATOMIC_COPY_MAX) && access_ok(VERIFY_WRITE, to, n) &&
+	    likely(!__copy_to_user_inatomic(to, from, n)))
+		return 0;
+
+	binder_sleep_begin();
+	n = copy_to_user(to, from, n);
+	binder_sleep_end();
+	return n;
+}
+
+/* get_user() and put_user() with the lock held. x: value, ptr: where it is in the memory of the calling process. Result: 0 or -EFAULT */
+#define binder_get_user(x, ptr) ({					\
+	typeof(*(ptr)) __val = 0;					\
+	int __err = binder_copy_from_user(&__val, ptr, sizeof(__val)) ? -EFAULT : 0; \
+	(x) = __val;							\
+	__err;								\
+})
+#define binder_put_user(x, ptr) ({					\
+	typeof(*(ptr)) __val = (x);					\
+	binder_copy_to_user(ptr, &__val, sizeof(__val)) ? -EFAULT : 0;	\
+})
+
+/* All user copies in this file happen with the lock held, where these would sleep with preemption off, or fail for no reason. */
+#pragma GCC poison copy_from_user copy_to_user get_user put_user
+
 /*
  * copied from get_unused_fd_flags
  */
@@ -525,7 +674,9 @@ static long task_close_fd(struct binder_proc *proc, unsigned int fd)
 	__clear_close_on_exec(fd, fdt);
 	__put_unused_fd(files, fd);
 	spin_unlock(&files->file_lock);
+	binder_sleep_begin();
 	retval = filp_close(filp, files);
+	binder_sleep_end();
 
 	/* can't restart close syscall because file table entry was cleared */
 	if (unlikely(retval == -ERESTARTSYS ||
@@ -541,18 +692,6 @@ out_unlock:
 	return -EBADF;
 }
 
-static inline void binder_lock(const char *tag)
-{
-	trace_binder_lock(tag);
-	mutex_lock(&binder_main_lock);
-	trace_binder_locked(tag);
-}
-
-static inline void binder_unlock(const char *tag)
-{
-	trace_binder_unlock(tag);
-	mutex_unlock(&binder_main_lock);
-}
 
 static void binder_set_nice(long nice)
 {
@@ -793,6 +932,8 @@ static int binder_update_page_range(struct binder_proc *proc, int allocate,
 				    void *start, void *end,
 				    struct vm_area_struct *vma)
 {
+	int ret;
+
 	/*
 	 * For regular updates, move up start if needed since MIN_ALLOC pages
 	 * are always mapped, and KEEP_ALLOC pages stay once they were used
@@ -804,7 +945,12 @@ static int binder_update_page_range(struct binder_proc *proc, int allocate,
 	while (allocate && start < end && proc->pages[(start - proc->buffer) / PAGE_SIZE])
 		start += PAGE_SIZE;
 
-	return __binder_update_page_range(proc, allocate, start, end, vma);
+	if (start >= end)
+		return 0;
+	binder_sleep_begin();
+	ret = __binder_update_page_range(proc, allocate, start, end, vma);
+	binder_sleep_end();
+	return ret;
 }
 
 static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
@@ -896,7 +1042,7 @@ static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 	if (buffer_size != size) {
 		struct binder_buffer *new_buffer;
 
-		new_buffer = kzalloc(sizeof(*buffer), GFP_KERNEL);
+		new_buffer = binder_kzalloc(sizeof(*buffer));
 		if (!new_buffer) {
 			pr_err("%s: %d failed to alloc new buffer struct\n",
 			       __func__, proc->pid);
@@ -1085,7 +1231,7 @@ static struct binder_node *binder_new_node(struct binder_proc *proc,
 			return NULL;
 	}
 
-	node = kzalloc(sizeof(*node), GFP_KERNEL);
+	node = binder_kzalloc(sizeof(*node));
 	if (node == NULL)
 		return NULL;
 	binder_stats_created(BINDER_STAT_NODE);
@@ -1232,7 +1378,7 @@ static struct binder_ref *binder_get_ref_for_node(struct binder_proc *proc,
 		else
 			return ref;
 	}
-	new_ref = kzalloc(sizeof(*ref), GFP_KERNEL);
+	new_ref = binder_kzalloc(sizeof(*ref));
 	if (new_ref == NULL)
 		return NULL;
 	binder_stats_created(BINDER_STAT_REF);
@@ -1880,7 +2026,10 @@ static int binder_translate_fd(int fd,
 		goto err_security;
 	}
 
+	/* It may have to make the table of files bigger. */
+	binder_sleep_begin();
 	target_fd = task_get_unused_fd_flags(target_proc, O_CLOEXEC);
+	binder_sleep_end();
 	if (target_fd < 0) {
 		ret = -ENOMEM;
 		goto err_get_unused_fd;
@@ -1894,7 +2043,9 @@ static int binder_translate_fd(int fd,
 
 err_get_unused_fd:
 err_security:
+	binder_sleep_begin();
 	fput(file);
+	binder_sleep_end();
 err_fget:
 err_fd_not_accepted:
 	return ret;
@@ -2149,14 +2300,14 @@ static void binder_transaction(struct binder_proc *proc,
 	e->to_proc = target_proc->pid;
 
 	/* TODO: reuse incoming transaction for reply */
-	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	t = binder_kzalloc(sizeof(*t));
 	if (t == NULL) {
 		return_error = BR_FAILED_REPLY;
 		goto err_alloc_t_failed;
 	}
 	binder_stats_created(BINDER_STAT_TRANSACTION);
 
-	tcomplete = kzalloc(sizeof(*tcomplete), GFP_KERNEL);
+	tcomplete = binder_kzalloc(sizeof(*tcomplete));
 	if (tcomplete == NULL) {
 		return_error = BR_FAILED_REPLY;
 		goto err_alloc_tcomplete_failed;
@@ -2249,14 +2400,14 @@ static void binder_transaction(struct binder_proc *proc,
 				      ALIGN(tr->data_size, sizeof(void *)));
 	offp = off_start;
 
-	if (copy_from_user(t->buffer->data, (const void __user *)(uintptr_t)
+	if (binder_copy_from_user(t->buffer->data, (const void __user *)(uintptr_t)
 			   tr->data.ptr.buffer, tr->data_size)) {
 		binder_user_error("%d:%d got transaction with invalid data ptr\n",
 				proc->pid, thread->pid);
 		return_error = BR_FAILED_REPLY;
 		goto err_copy_data_failed;
 	}
-	if (copy_from_user(offp, (const void __user *)(uintptr_t)
+	if (binder_copy_from_user(offp, (const void __user *)(uintptr_t)
 			   tr->data.ptr.offsets, tr->offsets_size)) {
 		binder_user_error("%d:%d got transaction with invalid offsets ptr\n",
 				proc->pid, thread->pid);
@@ -2375,7 +2526,7 @@ static void binder_transaction(struct binder_proc *proc,
 				return_error = BR_FAILED_REPLY;
 				goto err_bad_offset;
 			}
-			if (copy_from_user(sg_bufp,
+			if (binder_copy_from_user(sg_bufp,
 					   (const void __user *)(uintptr_t)
 					   bp->buffer, bp->length)) {
 				binder_user_error("%d:%d got transaction with invalid offsets ptr\n",
@@ -2429,9 +2580,7 @@ static void binder_transaction(struct binder_proc *proc,
 	list_add_tail(&tcomplete->entry, &thread->todo);
 	if (target_wait) {
 		if (reply || !(t->flags & TF_ONE_WAY)) {
-			preempt_disable();
 			wake_up_interruptible_sync(target_wait);
-			sched_preempt_enable_no_resched();
 		}
 		else {
 			wake_up_interruptible(target_wait);
@@ -2496,7 +2645,7 @@ static int binder_thread_write(struct binder_proc *proc,
 	void __user *end = buffer + size;
 
 	while (ptr < end && thread->return_error == BR_OK) {
-		if (get_user(cmd, (uint32_t __user *)ptr))
+		if (binder_get_user(cmd, (uint32_t __user *)ptr))
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
@@ -2514,7 +2663,7 @@ static int binder_thread_write(struct binder_proc *proc,
 			struct binder_ref *ref;
 			const char *debug_string;
 
-			if (get_user(target, (uint32_t __user *)ptr))
+			if (binder_get_user(target, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
 			if (target == 0 && context->binder_context_mgr_node &&
@@ -2566,10 +2715,10 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_uintptr_t cookie;
 			struct binder_node *node;
 
-			if (get_user(node_ptr, (binder_uintptr_t __user *)ptr))
+			if (binder_get_user(node_ptr, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
-			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+			if (binder_get_user(cookie, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
 			node = binder_get_node(proc, node_ptr);
@@ -2629,7 +2778,7 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_uintptr_t data_ptr;
 			struct binder_buffer *buffer;
 
-			if (get_user(data_ptr, (binder_uintptr_t __user *)ptr))
+			if (binder_get_user(data_ptr, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
 
@@ -2672,7 +2821,7 @@ static int binder_thread_write(struct binder_proc *proc,
 		case BC_REPLY_SG: {
 			struct binder_transaction_data_sg tr;
 
-			if (copy_from_user(&tr, ptr, sizeof(tr)))
+			if (binder_copy_from_user(&tr, ptr, sizeof(tr)))
 				return -EFAULT;
 			ptr += sizeof(tr);
 			binder_transaction(proc, thread, &tr.transaction_data,
@@ -2683,7 +2832,7 @@ static int binder_thread_write(struct binder_proc *proc,
 		case BC_REPLY: {
 			struct binder_transaction_data tr;
 
-			if (copy_from_user(&tr, ptr, sizeof(tr)))
+			if (binder_copy_from_user(&tr, ptr, sizeof(tr)))
 				return -EFAULT;
 			ptr += sizeof(tr);
 			binder_transaction(proc, thread, &tr,
@@ -2734,10 +2883,10 @@ static int binder_thread_write(struct binder_proc *proc,
 			struct binder_ref *ref;
 			struct binder_ref_death *death;
 
-			if (get_user(target, (uint32_t __user *)ptr))
+			if (binder_get_user(target, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
-			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+			if (binder_get_user(cookie, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
 			ref = binder_get_ref(proc, target, false);
@@ -2766,7 +2915,7 @@ static int binder_thread_write(struct binder_proc *proc,
 						proc->pid, thread->pid);
 					break;
 				}
-				death = kzalloc(sizeof(*death), GFP_KERNEL);
+				death = binder_kzalloc(sizeof(*death));
 				if (death == NULL) {
 					thread->return_error = BR_ERROR;
 					binder_debug(BINDER_DEBUG_FAILED_TRANSACTION,
@@ -2820,7 +2969,7 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_uintptr_t cookie;
 			struct binder_ref_death *death = NULL;
 
-			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+			if (binder_get_user(cookie, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 
 			ptr += sizeof(cookie);
@@ -2901,7 +3050,7 @@ static int binder_thread_read(struct binder_proc *proc,
 	int wait_for_proc_work;
 
 	if (*consumed == 0) {
-		if (put_user(BR_NOOP, (uint32_t __user *)ptr))
+		if (binder_put_user(BR_NOOP, (uint32_t __user *)ptr))
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 	}
@@ -2912,7 +3061,7 @@ retry:
 
 	if (thread->return_error != BR_OK && ptr < end) {
 		if (thread->return_error2 != BR_OK) {
-			if (put_user(thread->return_error2, (uint32_t __user *)ptr))
+			if (binder_put_user(thread->return_error2, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
 			binder_stat_br(proc, thread, thread->return_error2);
@@ -2920,7 +3069,7 @@ retry:
 				goto done;
 			thread->return_error2 = BR_OK;
 		}
-		if (put_user(thread->return_error, (uint32_t __user *)ptr))
+		if (binder_put_user(thread->return_error, (uint32_t __user *)ptr))
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 		binder_stat_br(proc, thread, thread->return_error);
@@ -2996,7 +3145,7 @@ retry:
 		} break;
 		case BINDER_WORK_TRANSACTION_COMPLETE: {
 			cmd = BR_TRANSACTION_COMPLETE;
-			if (put_user(cmd, (uint32_t __user *)ptr))
+			if (binder_put_user(cmd, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
 
@@ -3038,14 +3187,14 @@ retry:
 				node->has_weak_ref = 0;
 			}
 			if (cmd != BR_NOOP) {
-				if (put_user(cmd, (uint32_t __user *)ptr))
+				if (binder_put_user(cmd, (uint32_t __user *)ptr))
 					return -EFAULT;
 				ptr += sizeof(uint32_t);
-				if (put_user(node->ptr,
+				if (binder_put_user(node->ptr,
 					     (binder_uintptr_t __user *)ptr))
 					return -EFAULT;
 				ptr += sizeof(binder_uintptr_t);
-				if (put_user(node->cookie,
+				if (binder_put_user(node->cookie,
 					     (binder_uintptr_t __user *)ptr))
 					return -EFAULT;
 				ptr += sizeof(binder_uintptr_t);
@@ -3085,10 +3234,10 @@ retry:
 				cmd = BR_CLEAR_DEATH_NOTIFICATION_DONE;
 			else
 				cmd = BR_DEAD_BINDER;
-			if (put_user(cmd, (uint32_t __user *)ptr))
+			if (binder_put_user(cmd, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
-			if (put_user(death->cookie,
+			if (binder_put_user(death->cookie,
 				     (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
@@ -3162,10 +3311,10 @@ retry:
 			trsize = sizeof(tr);
 		}
 
-		if (put_user(cmd, (uint32_t __user *)ptr))
+		if (binder_put_user(cmd, (uint32_t __user *)ptr))
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
-		if (copy_to_user(ptr, &tr, trsize))
+		if (binder_copy_to_user(ptr, &tr, trsize))
 			return -EFAULT;
 		ptr += trsize;
 
@@ -3209,7 +3358,7 @@ done:
 		binder_debug(BINDER_DEBUG_THREADS,
 			     "%d:%d BR_SPAWN_LOOPER\n",
 			     proc->pid, thread->pid);
-		if (put_user(BR_SPAWN_LOOPER, (uint32_t __user *)buffer))
+		if (binder_put_user(BR_SPAWN_LOOPER, (uint32_t __user *)buffer))
 			return -EFAULT;
 		binder_stat_br(proc, thread, BR_SPAWN_LOOPER);
 	}
@@ -3284,7 +3433,7 @@ static struct binder_thread *binder_get_thread(struct binder_proc *proc)
 			break;
 	}
 	if (*p == NULL) {
-		thread = kzalloc(sizeof(*thread), GFP_KERNEL);
+		thread = binder_kzalloc(sizeof(*thread));
 		if (thread == NULL)
 			return NULL;
 		binder_stats_created(BINDER_STAT_THREAD);
@@ -3594,7 +3743,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			ret = -EINVAL;
 			goto err;
 		}
-		if (copy_from_user(&bwr, ubuf, sizeof(bwr))) {
+		if (binder_copy_from_user(&bwr, ubuf, sizeof(bwr))) {
 			ret = -EFAULT;
 			goto err;
 		}
@@ -3609,7 +3758,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			trace_binder_write_done(ret);
 			if (ret < 0) {
 				bwr.read_consumed = 0;
-				if (copy_to_user(ubuf, &bwr, sizeof(bwr)))
+				if (binder_copy_to_user(ubuf, &bwr, sizeof(bwr)))
 					ret = -EFAULT;
 				goto err;
 			}
@@ -3620,7 +3769,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			if (!list_empty(&proc->todo))
 				wake_up_interruptible(&proc->wait);
 			if (ret < 0) {
-				if (copy_to_user(ubuf, &bwr, sizeof(bwr)))
+				if (binder_copy_to_user(ubuf, &bwr, sizeof(bwr)))
 					ret = -EFAULT;
 				goto err;
 			}
@@ -3630,14 +3779,14 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			     proc->pid, thread->pid,
 			     (u64)bwr.write_consumed, (u64)bwr.write_size,
 			     (u64)bwr.read_consumed, (u64)bwr.read_size);
-		if (copy_to_user(ubuf, &bwr, sizeof(bwr))) {
+		if (binder_copy_to_user(ubuf, &bwr, sizeof(bwr))) {
 			ret = -EFAULT;
 			goto err;
 		}
 		break;
 	}
 	case BINDER_SET_MAX_THREADS:
-		if (copy_from_user(&proc->max_threads, ubuf, sizeof(proc->max_threads))) {
+		if (binder_copy_from_user(&proc->max_threads, ubuf, sizeof(proc->max_threads))) {
 			ret = -EINVAL;
 			goto err;
 		}
@@ -3645,7 +3794,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_SET_CONTEXT_MGR_EXT: {
 		struct flat_binder_object fbo;
 
-		if (copy_from_user(&fbo, ubuf, sizeof(fbo))) {
+		if (binder_copy_from_user(&fbo, ubuf, sizeof(fbo))) {
 			ret = -EINVAL;
 			goto err;
 		}
@@ -3660,7 +3809,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_FREEZE: {
 		struct binder_freeze_info info;
 
-		if (copy_from_user(&info, ubuf, sizeof(info))) {
+		if (binder_copy_from_user(&info, ubuf, sizeof(info))) {
 			ret = -EFAULT;
 			goto err;
 		}
@@ -3672,14 +3821,14 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case BINDER_GET_FROZEN_INFO: {
 		struct binder_frozen_status_info info;
 
-		if (copy_from_user(&info, ubuf, sizeof(info))) {
+		if (binder_copy_from_user(&info, ubuf, sizeof(info))) {
 			ret = -EFAULT;
 			goto err;
 		}
 		ret = binder_ioctl_get_frozen_info(&info);
 		if (ret < 0)
 			goto err;
-		if (copy_to_user(ubuf, &info, sizeof(info))) {
+		if (binder_copy_to_user(ubuf, &info, sizeof(info))) {
 			ret = -EFAULT;
 			goto err;
 		}
@@ -3696,7 +3845,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			ret = -EINVAL;
 			goto err;
 		}
-		if (put_user(BINDER_CURRENT_PROTOCOL_VERSION, &((struct binder_version *)ubuf)->protocol_version)) {
+		if (binder_put_user(BINDER_CURRENT_PROTOCOL_VERSION, &((struct binder_version *)ubuf)->protocol_version)) {
 			ret = -EINVAL;
 			goto err;
 		}
@@ -3989,7 +4138,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 	struct rb_node *n;
 	struct binder_buffer *buffer;
 	int threads, nodes, incoming_refs, outgoing_refs, buffers,
-		active_transactions, page_count;
+		active_transactions;
 
 	BUG_ON(proc->vma);
 	BUG_ON(proc->files);
@@ -4086,6 +4235,21 @@ static void binder_deferred_release(struct binder_proc *proc)
 
 	binder_stats_deleted(BINDER_STAT_PROC);
 
+	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
+		     "%s: %d threads %d, nodes %d (ref %d), refs %d, active transactions %d, buffers %d\n",
+		     __func__, proc->pid, threads, nodes, incoming_refs,
+		     outgoing_refs, active_transactions, buffers);
+}
+
+/**
+ * binder_free_proc() - free the memory of a process that has closed binder
+ * @proc:	the process, after binder_deferred_release(): nobody else knows it any more, so the lock isn't needed
+ */
+static void binder_free_proc(struct binder_proc *proc)
+{
+	struct binder_buffer *buffer;
+	int page_count;
+
 	while (!list_empty(&proc->buffers)) {
 		buffer = list_first_entry(&proc->buffers,
 					  struct binder_buffer, entry);
@@ -4121,10 +4285,8 @@ static void binder_deferred_release(struct binder_proc *proc)
 	put_task_struct(proc->tsk);
 	put_cred(binder_get_cred(proc));
 
-	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
-		     "%s: %d threads %d, nodes %d (ref %d), refs %d, active transactions %d, buffers %d, pages %d\n",
-		     __func__, proc->pid, threads, nodes, incoming_refs,
-		     outgoing_refs, active_transactions, buffers, page_count);
+	binder_debug(BINDER_DEBUG_OPEN_CLOSE, "%s: %d pages %d\n",
+		     __func__, proc->pid, page_count);
 
 	kfree(proc);
 }
@@ -4162,9 +4324,11 @@ static void binder_deferred_func(struct work_struct *work)
 			binder_deferred_flush(proc);
 
 		if (defer & BINDER_DEFERRED_RELEASE)
-			binder_deferred_release(proc); /* frees proc */
+			binder_deferred_release(proc);
 
 		binder_unlock(__func__);
+		if (defer & BINDER_DEFERRED_RELEASE)
+			binder_free_proc(proc);
 		if (files)
 			put_files_struct(files);
 	} while (proc);
@@ -4511,7 +4675,7 @@ static int binder_state_show(struct seq_file *m, void *unused)
 	int do_lock = !binder_debug_no_lock;
 
 	if (do_lock)
-		binder_lock(__func__);
+		binder_lock_show(__func__);
 
 	seq_puts(m, "binder state:\n");
 
@@ -4523,7 +4687,7 @@ static int binder_state_show(struct seq_file *m, void *unused)
 	hlist_for_each_entry(proc, pos, &binder_procs, proc_node)
 		print_binder_proc(m, proc, 1);
 	if (do_lock)
-		binder_unlock(__func__);
+		binder_unlock_show(__func__);
 	return 0;
 }
 
@@ -4534,7 +4698,7 @@ static int binder_stats_show(struct seq_file *m, void *unused)
 	int do_lock = !binder_debug_no_lock;
 
 	if (do_lock)
-		binder_lock(__func__);
+		binder_lock_show(__func__);
 
 	seq_puts(m, "binder stats:\n");
 
@@ -4543,7 +4707,7 @@ static int binder_stats_show(struct seq_file *m, void *unused)
 	hlist_for_each_entry(proc, pos, &binder_procs, proc_node)
 		print_binder_proc_stats(m, proc);
 	if (do_lock)
-		binder_unlock(__func__);
+		binder_unlock_show(__func__);
 	return 0;
 }
 
@@ -4554,13 +4718,13 @@ static int binder_transactions_show(struct seq_file *m, void *unused)
 	int do_lock = !binder_debug_no_lock;
 
 	if (do_lock)
-		binder_lock(__func__);
+		binder_lock_show(__func__);
 
 	seq_puts(m, "binder transactions:\n");
 	hlist_for_each_entry(proc, pos, &binder_procs, proc_node)
 		print_binder_proc(m, proc, 0);
 	if (do_lock)
-		binder_unlock(__func__);
+		binder_unlock_show(__func__);
 	return 0;
 }
 
@@ -4572,7 +4736,7 @@ static int binder_proc_show(struct seq_file *m, void *unused)
 	int do_lock = !binder_debug_no_lock;
 
 	if (do_lock)
-		binder_lock(__func__);
+		binder_lock_show(__func__);
 
 	hlist_for_each_entry(itr, pos, &binder_procs, proc_node) {
 		if (itr->pid == pid) {
@@ -4581,7 +4745,7 @@ static int binder_proc_show(struct seq_file *m, void *unused)
 		}
 	}
 	if (do_lock)
-		binder_unlock(__func__);
+		binder_unlock_show(__func__);
 	return 0;
 }
 
