@@ -245,6 +245,11 @@ struct binder_work {
 	} type;
 };
 
+struct binder_priority {
+	unsigned int sched_policy;	/* SCHED_... */
+	int prio;			/* of the kernel, 0-139 */
+};
+
 struct binder_node {
 	int debug_id;
 	struct binder_work work;
@@ -266,7 +271,9 @@ struct binder_node {
 	unsigned has_async_transaction:1;
 	unsigned accept_fds:1;
 	unsigned txn_security_ctx:1;
-	unsigned min_priority:8;
+	unsigned inherit_rt:1;
+	unsigned sched_policy:2;
+	unsigned min_priority:8;	/* of the kernel */
 	struct list_head async_todo;
 };
 
@@ -347,7 +354,7 @@ struct binder_proc {
 	int max_threads;
 	int requested_threads;
 	int requested_threads_started;
-	long default_priority;
+	struct binder_priority default_priority;
 	struct dentry *debugfs_entry;
 	struct binder_context *context;
 	bool is_frozen;		/* sync transactions to it fail, see BINDER_FREEZE */
@@ -369,6 +376,7 @@ struct binder_thread {
 	struct binder_proc *proc;
 	struct rb_node rb_node;
 	struct list_head waiting_thread_node;	/* in proc->waiting_threads */
+	struct task_struct *task;
 	int pid;
 	int looper;
 	struct binder_transaction *transaction_stack;
@@ -396,8 +404,9 @@ struct binder_transaction {
 	struct binder_buffer *buffer;
 	unsigned int	code;
 	unsigned int	flags;
-	long	priority;
-	long	saved_priority;
+	struct binder_priority	priority;
+	struct binder_priority	saved_priority;
+	bool	set_priority_called;
 	uid_t	sender_euid;
 	binder_uintptr_t security_ctx;
 };
@@ -819,22 +828,126 @@ static int binder_wait_for_work(struct binder_thread *thread, bool do_proc_work)
 	return ret;
 }
 
-static void binder_set_nice(long nice)
-{
-	long min_nice;
+/* Priorities of the kernel: 0-99 real-time, 100-139 nice -20 to 19; lower is more important */
+#define BINDER_NICE_TO_PRIO(nice)	(MAX_RT_PRIO + (nice) + 20)
+#define BINDER_PRIO_TO_NICE(prio)	((prio) - MAX_RT_PRIO - 20)
 
-	if (can_nice(current, nice)) {
-		set_user_nice(current, nice);
+/**
+ * binder_rt_policy() - is that a real-time policy?
+ * @policy:	SCHED_...
+ *
+ * Return: true if so
+ */
+static inline bool binder_rt_policy(int policy)
+{
+	return policy == SCHED_FIFO || policy == SCHED_RR;
+}
+
+/**
+ * binder_supported_policy() - can that policy be passed on?
+ * @policy:	SCHED_...
+ *
+ * Return: true if so
+ */
+static inline bool binder_supported_policy(int policy)
+{
+	return binder_rt_policy(policy) || policy == SCHED_NORMAL || policy == SCHED_BATCH;
+}
+
+/**
+ * binder_kernel_prio() - priority of the kernel for one that a program gave
+ * @policy:	SCHED_...
+ * @prio:	1-99 for real-time policies, else nice
+ *
+ * Return: 0-139
+ */
+static int binder_kernel_prio(int policy, int prio)
+{
+	return binder_rt_policy(policy) ? MAX_USER_RT_PRIO - 1 - prio : BINDER_NICE_TO_PRIO(prio);
+}
+
+/**
+ * binder_do_set_priority() - give a thread another priority
+ * @task:	the thread
+ * @desired:	the priority
+ * @verify:	not more than the limits of the thread allow
+ */
+static void binder_do_set_priority(struct task_struct *task, struct binder_priority desired, bool verify)
+{
+	int policy = desired.sched_policy, prio;
+	bool may;
+
+	if (task->policy == policy && task->normal_prio == desired.prio)
 		return;
+
+	may = !verify || has_capability_noaudit(task, CAP_SYS_NICE);
+	if (binder_rt_policy(policy)) {
+		long max = may ? MAX_USER_RT_PRIO - 1 : task_rlimit(task, RLIMIT_RTPRIO);
+
+		prio = min_t(long, MAX_USER_RT_PRIO - 1 - desired.prio, max);
+		if (prio < 1) {
+			policy = SCHED_NORMAL;
+			prio = -20;
+		}
+	} else
+		prio = BINDER_PRIO_TO_NICE(desired.prio);
+	if (!binder_rt_policy(policy) && !may) {
+		long min_nice = 20 - (long)task_rlimit(task, RLIMIT_NICE);
+
+		if (min_nice > 19) {
+			binder_user_error("%d RLIMIT_NICE not set\n", task->pid);
+			return;
+		}
+		prio = max_t(long, prio, min_nice);
 	}
-	min_nice = 20 - current->signal->rlim[RLIMIT_NICE].rlim_cur;
-	binder_debug(BINDER_DEBUG_PRIORITY_CAP,
-		     "%d: nice value %ld not allowed use %ld instead\n",
-		      current->pid, nice, min_nice);
-	set_user_nice(current, min_nice);
-	if (min_nice < 20)
+
+	if (task->policy != policy || binder_rt_policy(policy)) {
+		struct sched_param params = { .sched_priority = binder_rt_policy(policy) ? prio : 0 };
+
+		sched_setscheduler_nocheck(task, policy | SCHED_RESET_ON_FORK, &params);
+	}
+	if (!binder_rt_policy(policy))
+		set_user_nice(task, prio);
+}
+
+/**
+ * binder_restore_priority() - give the calling thread its priority back
+ * @desired:	the priority
+ */
+static void binder_restore_priority(struct binder_priority desired)
+{
+	binder_do_set_priority(current, desired, false);
+}
+
+/**
+ * binder_transaction_priority() - give a thread the priority for a transaction
+ * @task:	the thread that is going to handle it
+ * @t:		the transaction; remembers the priority of the thread
+ * @node:	where the transaction goes to: it can ask for a minimum
+ *
+ * The sender does that before it wakes the thread, so that this gets a CPU at once. If all threads are busy, the one that takes the transaction later
+ * does it itself.
+ */
+static void binder_transaction_priority(struct task_struct *task, struct binder_transaction *t, struct binder_node *node)
+{
+	struct binder_priority desired = t->priority;
+
+	if (t->set_priority_called)
 		return;
-	binder_user_error("%d RLIMIT_NICE not set\n", current->pid);
+	t->set_priority_called = true;
+	t->saved_priority.sched_policy = task->policy;
+	t->saved_priority.prio = task->normal_prio;
+
+	if (!node->inherit_rt && binder_rt_policy(desired.sched_policy)) {
+		desired.sched_policy = SCHED_NORMAL;
+		desired.prio = BINDER_NICE_TO_PRIO(0);
+	}
+	if (node->min_priority < t->priority.prio ||
+	    (node->min_priority == t->priority.prio && node->sched_policy == SCHED_FIFO)) {
+		desired.sched_policy = node->sched_policy;
+		desired.prio = node->min_priority;
+	}
+	binder_do_set_priority(task, desired, true);
 }
 
 static struct binder_buffer *binder_buffer_next(struct binder_buffer *buffer)
@@ -1369,6 +1482,10 @@ static struct binder_node *binder_new_node(struct binder_proc *proc,
 	node->cookie = cookie;
 	node->work.type = BINDER_WORK_NODE;
 	node->txn_security_ctx = !!(flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
+	node->sched_policy = (flags & FLAT_BINDER_FLAG_SCHED_POLICY_MASK) >> FLAT_BINDER_FLAG_SCHED_POLICY_SHIFT;
+	/* The mask holds a signed byte: nice goes down to -20. */
+	node->min_priority = clamp(binder_kernel_prio(node->sched_policy, (s8)(flags & FLAT_BINDER_FLAG_PRIORITY_MASK)), 0, MAX_PRIO - 1);
+	node->inherit_rt = !!(flags & FLAT_BINDER_FLAG_INHERIT_RT);
 	INIT_LIST_HEAD(&node->work.entry);
 	INIT_LIST_HEAD(&node->async_todo);
 	binder_debug(BINDER_DEBUG_INTERNAL_REFS,
@@ -2023,7 +2140,6 @@ static int binder_translate_binder(struct flat_binder_object *fp,
 		if (!node)
 			return -ENOMEM;
 
-		node->min_priority = fp->flags & FLAT_BINDER_FLAG_PRIORITY_MASK;
 		node->accept_fds = !!(fp->flags & FLAT_BINDER_FLAG_ACCEPTS_FDS);
 	}
 	if (fp->cookie != node->cookie) {
@@ -2303,6 +2419,8 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_context *context = proc->context;
 	char *secctx = NULL;
 	u32 secctx_sz = 0;
+	struct binder_priority saved_priority;
+	bool restore = false;
 
 	e = binder_transaction_log_add(&binder_transaction_log);
 	e->call_type = reply ? 2 : !!(tr->flags & TF_ONE_WAY);
@@ -2321,7 +2439,6 @@ static void binder_transaction(struct binder_proc *proc,
 			return_error = BR_FAILED_REPLY;
 			goto err_empty_call_stack;
 		}
-		binder_set_nice(in_reply_to->saved_priority);
 		if (in_reply_to->to_thread != thread) {
 			binder_user_error("%d:%d got reply transaction with bad transaction stack, transaction %d has target %d:%d\n",
 				proc->pid, thread->pid, in_reply_to->debug_id,
@@ -2333,6 +2450,9 @@ static void binder_transaction(struct binder_proc *proc,
 			in_reply_to = NULL;
 			goto err_bad_call_stack;
 		}
+		/* The own priority comes back at the end: until then this thread works for the one that waits. */
+		saved_priority = in_reply_to->saved_priority;
+		restore = in_reply_to->set_priority_called;
 		thread->transaction_stack = in_reply_to->to_parent;
 		target_thread = in_reply_to->from;
 		if (target_thread == NULL) {
@@ -2463,7 +2583,13 @@ static void binder_transaction(struct binder_proc *proc,
 	t->to_thread = target_thread;
 	t->code = tr->code;
 	t->flags = tr->flags;
-	t->priority = task_nice(current);
+	if (!(t->flags & TF_ONE_WAY) && binder_supported_policy(current->policy)) {
+		t->priority.sched_policy = current->policy;
+		t->priority.prio = current->normal_prio;
+	} else {
+		/* Nobody waits for it: the usual priority of the process that gets it. */
+		t->priority = target_proc->default_priority;
+	}
 
 	if (target_node && target_node->txn_security_ctx) {
 		u32 secid;
@@ -2683,6 +2809,8 @@ static void binder_transaction(struct binder_proc *proc,
 		list_add_tail(&t->work.entry, &target_thread->todo);
 		list_add_tail(&tcomplete->entry, &thread->todo);
 		wake_up_interruptible_sync(&target_thread->wait);
+		if (restore)
+			binder_restore_priority(saved_priority);
 	} else {
 		bool pending_async = false;
 
@@ -2702,9 +2830,10 @@ static void binder_transaction(struct binder_proc *proc,
 
 		if (!target_thread && !pending_async)
 			target_thread = binder_select_thread(target_proc);
-		if (target_thread)
+		if (target_thread) {
+			binder_transaction_priority(target_thread->task, t, target_node);
 			list_add_tail(&t->work.entry, &target_thread->todo);
-		else if (pending_async)
+		} else if (pending_async)
 			list_add_tail(&t->work.entry, &target_node->async_todo);
 		else
 			list_add_tail(&t->work.entry, &target_proc->todo);
@@ -2751,6 +2880,8 @@ err_no_context_mgr_node:
 		*fe = *e;
 	}
 
+	if (restore)
+		binder_restore_priority(saved_priority);
 	BUG_ON(thread->return_error != BR_OK);
 	if (in_reply_to) {
 		thread->return_error = BR_TRANSACTION_COMPLETE;
@@ -3204,7 +3335,7 @@ retry:
 				binder_lock(__func__);
 			}
 		}
-		binder_set_nice(proc->default_priority);
+		binder_restore_priority(proc->default_priority);
 	}
 	if (non_block) {
 		if (!binder_has_work(thread, wait_for_proc_work))
@@ -3369,13 +3500,7 @@ retry:
 
 			trd->target.ptr = target_node->ptr;
 			trd->cookie =  target_node->cookie;
-			t->saved_priority = task_nice(current);
-			if (t->priority < target_node->min_priority &&
-			    !(t->flags & TF_ONE_WAY))
-				binder_set_nice(t->priority);
-			else if (!(t->flags & TF_ONE_WAY) ||
-				 t->saved_priority > target_node->min_priority)
-				binder_set_nice(target_node->min_priority);
+			binder_transaction_priority(current, t, target_node);
 			cmd = BR_TRANSACTION;
 		} else {
 			trd->target.ptr = 0;
@@ -3538,6 +3663,8 @@ static struct binder_thread *binder_get_thread(struct binder_proc *proc)
 		binder_stats_created(BINDER_STAT_THREAD);
 		thread->proc = proc;
 		thread->pid = current->pid;
+		get_task_struct(current);
+		thread->task = current;
 		init_waitqueue_head(&thread->wait);
 		INIT_LIST_HEAD(&thread->waiting_thread_node);
 		INIT_LIST_HEAD(&thread->todo);
@@ -3546,6 +3673,11 @@ static struct binder_thread *binder_get_thread(struct binder_proc *proc)
 		thread->looper |= BINDER_LOOPER_STATE_NEED_RETURN;
 		thread->return_error = BR_OK;
 		thread->return_error2 = BR_OK;
+	} else if (unlikely(thread->task != current)) {
+		/* Left by a thread that ended without a word; the number has a new owner. */
+		put_task_struct(thread->task);
+		get_task_struct(current);
+		thread->task = current;
 	}
 	return thread;
 }
@@ -3586,6 +3718,7 @@ static int binder_free_thread(struct binder_proc *proc,
 	if (send_reply)
 		binder_send_failed_reply(send_reply, BR_DEAD_REPLY);
 	binder_release_work(&thread->todo);
+	put_task_struct(thread->task);
 	/*
 	 * If this thread used poll, epoll may still have its wait queue in
 	 * its lists. POLLFREE makes it let go; we hold the global lock, so
@@ -4143,7 +4276,13 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	eproc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
 	INIT_LIST_HEAD(&proc->waiting_threads);
-	proc->default_priority = task_nice(current);
+	if (binder_supported_policy(current->policy)) {
+		proc->default_priority.sched_policy = current->policy;
+		proc->default_priority.prio = current->normal_prio;
+	} else {
+		proc->default_priority.sched_policy = SCHED_NORMAL;
+		proc->default_priority.prio = BINDER_NICE_TO_PRIO(0);
+	}
 	INIT_LIST_HEAD(&proc->buffers);
 	binder_dev = container_of(filp->private_data, struct binder_device,
 				  miscdev);
@@ -4440,13 +4579,13 @@ static void print_binder_transaction(struct seq_file *m, const char *prefix,
 				     struct binder_transaction *t)
 {
 	seq_printf(m,
-		   "%s %d: %pK from %d:%d to %d:%d code %x flags %x pri %ld r%d",
+		   "%s %d: %pK from %d:%d to %d:%d code %x flags %x pri %u:%d r%d",
 		   prefix, t->debug_id, t,
 		   t->from ? t->from->proc->pid : 0,
 		   t->from ? t->from->pid : 0,
 		   t->to_proc ? t->to_proc->pid : 0,
 		   t->to_thread ? t->to_thread->pid : 0,
-		   t->code, t->flags, t->priority, t->need_reply);
+		   t->code, t->flags, t->priority.sched_policy, t->priority.prio, t->need_reply);
 	if (t->buffer == NULL) {
 		seq_puts(m, " buffer free\n");
 		return;
