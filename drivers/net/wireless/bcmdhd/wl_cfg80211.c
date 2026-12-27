@@ -1536,7 +1536,8 @@ wl_cfg80211_add_virtual_iface(struct wiphy *wiphy,
 				wl_set_drv_status(cfg, CONNECTED, new_ndev);
 			if (type == NL80211_IFTYPE_P2P_CLIENT)
 				dhd_mode = DHD_FLAG_P2P_GC_MODE;
-			else if (type == NL80211_IFTYPE_P2P_GO)
+			else if (type == NL80211_IFTYPE_P2P_GO ||
+				type == NL80211_IFTYPE_AP)
 				dhd_mode = DHD_FLAG_P2P_GO_MODE;
 			DNGL_FUNC(dhd_cfg80211_set_p2p_info, (cfg, dhd_mode));
 			/* reinitialize completion to clear previous count */
@@ -6591,6 +6592,42 @@ exit:
 }
 
 
+/**
+ * wl_cfg80211_is_extra_ap() - Is this the access point beside the connection?
+ * @cfg: the driver's data
+ * @dev: the interface
+ * @bssidx: number of the interface in the firmware
+ *
+ * The extra interface is either the group of Wi-Fi Direct or a hotspot. The
+ * firmware runs both as a group owner. For a hotspot, Wi-Fi Direct may be off.
+ *
+ * Return: true if it is
+ */
+static bool
+wl_cfg80211_is_extra_ap(struct bcm_cfg80211 *cfg, struct net_device *dev, s32 bssidx)
+{
+	return cfg->p2p &&
+		(p2p_is_on(cfg) || dev != bcmcfg_to_prmry_ndev(cfg)) &&
+		bssidx == wl_to_p2p_bss_bssidx(cfg, P2PAPI_BSSCFG_CONNECTION);
+}
+
+/**
+ * wl_cfg80211_is_open_hotspot() - Is this a hotspot without a password?
+ * @dev: the interface
+ * @ies: what its beacon says about the encryption
+ *
+ * A group of Wi-Fi Direct always has a password. If it's missing there, the
+ * supplicant sends the rest later.
+ *
+ * Return: true if it is
+ */
+static bool
+wl_cfg80211_is_open_hotspot(struct net_device *dev, struct parsed_ies *ies)
+{
+	return !ies->wpa2_ie && !ies->wpa_ie && dev->ieee80211_ptr &&
+		dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP;
+}
+
 static s32
 wl_cfg80211_bcn_validate_sec(
 	struct net_device *dev,
@@ -6604,6 +6641,11 @@ wl_cfg80211_bcn_validate_sec(
 		/* For P2P GO, the sec type is WPA2-PSK */
 		WL_DBG(("P2P GO: validating wpa2_ie"));
 		if (wl_validate_wpa2ie(dev, ies->wpa2_ie, bssidx)  < 0)
+			return BCME_ERROR;
+
+	} else if (dev_role == NL80211_IFTYPE_P2P_GO &&
+		wl_cfg80211_is_open_hotspot(dev, ies)) {
+		if (wl_validate_opensecurity(dev, bssidx) < 0)
 			return BCME_ERROR;
 
 	} else if (dev_role == NL80211_IFTYPE_AP) {
@@ -6768,7 +6810,8 @@ wl_cfg80211_bcn_bringup_ap(
 
 	if (dev_role == NL80211_IFTYPE_P2P_GO) {
 		is_bssup = wl_cfgp2p_bss_isup(dev, bssidx);
-		if (!is_bssup && (ies->wpa2_ie != NULL)) {
+		if (!is_bssup && (ies->wpa2_ie != NULL ||
+			wl_cfg80211_is_open_hotspot(dev, ies))) {
 
 			err = wldev_ioctl(dev, WLC_SET_INFRA, &infra, sizeof(s32), true);
 			if (err < 0) {
@@ -7133,15 +7176,16 @@ wl_cfg80211_start_ap(
 		WL_ERR(("Find p2p index from dev(%p) failed\n", dev));
 		return BCME_ERROR;
 	}
-	if (p2p_is_on(cfg) &&
-		(bssidx == wl_to_p2p_bss_bssidx(cfg,
-		P2PAPI_BSSCFG_CONNECTION))) {
+	if (wl_cfg80211_is_extra_ap(cfg, dev, bssidx)) {
 		dev_role = NL80211_IFTYPE_P2P_GO;
 		WL_DBG(("Start AP req on P2P connection iface\n"));
 	}
 
-	if (!check_dev_role_integrity(cfg, dev_role))
+	/* Without an error, Android would show a hotspot that nobody can see */
+	if (!check_dev_role_integrity(cfg, dev_role)) {
+		err = -EINVAL;
 		goto fail;
+	}
 
 #if ((LINUX_VERSION_CODE >= KERNEL_VERSION(3, 6, 0)) && !defined(WL_COMPAT_WIRELESS))
 	if ((err = wl_cfg80211_set_channel(wiphy, dev,
@@ -7168,6 +7212,7 @@ wl_cfg80211_start_ap(
 		dev_role, bssidx)) < 0)
 	{
 		WL_ERR(("Beacon set security failed \n"));
+		err = -EINVAL;
 		goto fail;
 	}
 
@@ -7236,9 +7281,7 @@ wl_cfg80211_stop_ap(
 		WL_ERR(("Find p2p index from dev(%p) failed\n", dev));
 		return BCME_ERROR;
 	}
-	if (p2p_is_on(cfg) &&
-		(bssidx == wl_to_p2p_bss_bssidx(cfg,
-		P2PAPI_BSSCFG_CONNECTION))) {
+	if (wl_cfg80211_is_extra_ap(cfg, dev, bssidx)) {
 		dev_role = NL80211_IFTYPE_P2P_GO;
 	}
 
@@ -7318,9 +7361,7 @@ wl_cfg80211_change_beacon(
 		WL_ERR(("Find p2p index from dev(%p) failed\n", dev));
 		return BCME_ERROR;
 	}
-	if (p2p_is_on(cfg) &&
-		(bssidx == wl_to_p2p_bss_bssidx(cfg,
-		P2PAPI_BSSCFG_CONNECTION))) {
+	if (wl_cfg80211_is_extra_ap(cfg, dev, bssidx)) {
 		dev_role = NL80211_IFTYPE_P2P_GO;
 	}
 
@@ -7389,9 +7430,7 @@ wl_cfg80211_add_set_beacon(struct wiphy *wiphy, struct net_device *dev,
 		WL_ERR(("Find p2p index from dev(%p) failed\n", dev));
 		return BCME_ERROR;
 	}
-	if (p2p_is_on(cfg) &&
-		(bssidx == wl_to_p2p_bss_bssidx(cfg,
-		P2PAPI_BSSCFG_CONNECTION))) {
+	if (wl_cfg80211_is_extra_ap(cfg, dev, bssidx)) {
 		dev_role = NL80211_IFTYPE_P2P_GO;
 	}
 
