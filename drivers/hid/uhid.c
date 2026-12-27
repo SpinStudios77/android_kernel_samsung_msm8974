@@ -89,11 +89,35 @@ static int uhid_queue_event(struct uhid_device *uhid, __u32 event)
 	return 0;
 }
 
+/**
+ * uhid_hid_start() - Tell user space that the device has started
+ * @hid: the device
+ *
+ * Return: 0 or an error
+ */
 static int uhid_hid_start(struct hid_device *hid)
 {
 	struct uhid_device *uhid = hid->driver_data;
+	struct uhid_event *ev;
+	unsigned long flags;
 
-	return uhid_queue_event(uhid, UHID_START);
+	ev = kzalloc(sizeof(*ev), GFP_KERNEL);
+	if (!ev)
+		return -ENOMEM;
+
+	ev->type = UHID_START;
+	if (hid->report_enum[HID_FEATURE_REPORT].numbered)
+		ev->u.start.dev_flags |= UHID_DEV_NUMBERED_FEATURE_REPORTS;
+	if (hid->report_enum[HID_OUTPUT_REPORT].numbered)
+		ev->u.start.dev_flags |= UHID_DEV_NUMBERED_OUTPUT_REPORTS;
+	if (hid->report_enum[HID_INPUT_REPORT].numbered)
+		ev->u.start.dev_flags |= UHID_DEV_NUMBERED_INPUT_REPORTS;
+
+	spin_lock_irqsave(&uhid->qlock, flags);
+	uhid_queue(uhid, ev);
+	spin_unlock_irqrestore(&uhid->qlock, flags);
+
+	return 0;
 }
 
 static void uhid_hid_stop(struct hid_device *hid)
@@ -337,8 +361,15 @@ static struct hid_ll_driver uhid_hid_driver = {
 	.parse = uhid_hid_parse,
 };
 
-static int uhid_dev_create(struct uhid_device *uhid,
-			   const struct uhid_event *ev)
+/**
+ * uhid_dev_create2() - Create a device, the descriptor is in the request
+ * @uhid: the open /dev/uhid
+ * @ev: the request
+ *
+ * Return: 0 or an error
+ */
+static int uhid_dev_create2(struct uhid_device *uhid,
+			    const struct uhid_event *ev)
 {
 	struct hid_device *hid;
 	int ret;
@@ -346,19 +377,13 @@ static int uhid_dev_create(struct uhid_device *uhid,
 	if (uhid->running)
 		return -EALREADY;
 
-	uhid->rd_size = ev->u.create.rd_size;
+	uhid->rd_size = ev->u.create2.rd_size;
 	if (uhid->rd_size <= 0 || uhid->rd_size > HID_MAX_DESCRIPTOR_SIZE)
 		return -EINVAL;
 
-	uhid->rd_data = kmalloc(uhid->rd_size, GFP_KERNEL);
+	uhid->rd_data = kmemdup(ev->u.create2.rd_data, uhid->rd_size, GFP_KERNEL);
 	if (!uhid->rd_data)
 		return -ENOMEM;
-
-	if (copy_from_user(uhid->rd_data, ev->u.create.rd_data,
-			   uhid->rd_size)) {
-		ret = -EFAULT;
-		goto err_free;
-	}
 
 	hid = hid_allocate_device();
 	if (IS_ERR(hid)) {
@@ -366,21 +391,21 @@ static int uhid_dev_create(struct uhid_device *uhid,
 		goto err_free;
 	}
 
-	strncpy(hid->name, ev->u.create.name, 127);
+	strncpy(hid->name, ev->u.create2.name, 127);
 	hid->name[127] = 0;
-	strncpy(hid->phys, ev->u.create.phys, 63);
+	strncpy(hid->phys, ev->u.create2.phys, 63);
 	hid->phys[63] = 0;
-	strncpy(hid->uniq, ev->u.create.uniq, 63);
+	strncpy(hid->uniq, ev->u.create2.uniq, 63);
 	hid->uniq[63] = 0;
 
 	hid->ll_driver = &uhid_hid_driver;
 	hid->hid_get_raw_report = uhid_hid_get_raw;
 	hid->hid_output_raw_report = uhid_hid_output_raw;
-	hid->bus = ev->u.create.bus;
-	hid->vendor = ev->u.create.vendor;
-	hid->product = ev->u.create.product;
-	hid->version = ev->u.create.version;
-	hid->country = ev->u.create.country;
+	hid->bus = ev->u.create2.bus;
+	hid->vendor = ev->u.create2.vendor;
+	hid->product = ev->u.create2.product;
+	hid->version = ev->u.create2.version;
+	hid->country = ev->u.create2.country;
 	hid->driver_data = uhid;
 	hid->dev.parent = uhid_misc.this_device;
 
@@ -401,7 +426,35 @@ err_hid:
 	uhid->running = false;
 err_free:
 	kfree(uhid->rd_data);
+	uhid->rd_data = NULL;
 	return ret;
+}
+
+/**
+ * uhid_dev_create() - Create a device, the old request points to the descriptor
+ * @uhid: the open /dev/uhid
+ * @ev: the request, becomes a new one
+ *
+ * Return: 0 or an error
+ */
+static int uhid_dev_create(struct uhid_device *uhid, struct uhid_event *ev)
+{
+	struct uhid_create_req old = ev->u.create;
+
+	if (old.rd_size <= 0 || old.rd_size > HID_MAX_DESCRIPTOR_SIZE)
+		return -EINVAL;
+
+	/* name, phys and uniq are at the same place in both */
+	ev->u.create2.rd_size = old.rd_size;
+	ev->u.create2.bus = old.bus;
+	ev->u.create2.vendor = old.vendor;
+	ev->u.create2.product = old.product;
+	ev->u.create2.version = old.version;
+	ev->u.create2.country = old.country;
+	if (copy_from_user(ev->u.create2.rd_data, old.rd_data, old.rd_size))
+		return -EFAULT;
+
+	return uhid_dev_create2(uhid, ev);
 }
 
 static int uhid_dev_destroy(struct uhid_device *uhid)
@@ -416,7 +469,9 @@ static int uhid_dev_destroy(struct uhid_device *uhid)
 	wake_up_interruptible(&uhid->report_wait);
 
 	hid_destroy_device(uhid->hid);
+	uhid->hid = NULL;
 	kfree(uhid->rd_data);
+	uhid->rd_data = NULL;
 
 	return 0;
 }
@@ -428,6 +483,24 @@ static int uhid_dev_input(struct uhid_device *uhid, struct uhid_event *ev)
 
 	hid_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input.data,
 			 min_t(size_t, ev->u.input.size, UHID_DATA_MAX), 0);
+
+	return 0;
+}
+
+/**
+ * uhid_dev_input2() - Pass a report on, for example a key that was pressed
+ * @uhid: the open /dev/uhid
+ * @ev: the report
+ *
+ * Return: 0 or an error
+ */
+static int uhid_dev_input2(struct uhid_device *uhid, struct uhid_event *ev)
+{
+	if (!uhid->running)
+		return -EINVAL;
+
+	hid_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input2.data,
+			 min_t(size_t, ev->u.input2.size, UHID_DATA_MAX), 0);
 
 	return 0;
 }
@@ -566,13 +639,25 @@ static ssize_t uhid_char_write(struct file *file, const char __user *buffer,
 
 	switch (uhid->input_buf.type) {
 	case UHID_CREATE:
-		ret = uhid_dev_create(uhid, &uhid->input_buf);
+		/* It has a pointer that is read from, so it has to come from the
+		 * process that opened the file, and not through splice().
+		 */
+		if (file->f_cred != current_cred() || segment_eq(get_fs(), KERNEL_DS))
+			ret = -EACCES;
+		else
+			ret = uhid_dev_create(uhid, &uhid->input_buf);
+		break;
+	case UHID_CREATE2:
+		ret = uhid_dev_create2(uhid, &uhid->input_buf);
 		break;
 	case UHID_DESTROY:
 		ret = uhid_dev_destroy(uhid);
 		break;
 	case UHID_INPUT:
 		ret = uhid_dev_input(uhid, &uhid->input_buf);
+		break;
+	case UHID_INPUT2:
+		ret = uhid_dev_input2(uhid, &uhid->input_buf);
 		break;
 	case UHID_FEATURE_ANSWER:
 		ret = uhid_dev_feature_answer(uhid, &uhid->input_buf);
