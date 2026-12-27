@@ -91,11 +91,11 @@ struct tzbsp_video_set_state_req {
 #define IS_VENUS_IN_VALID_STATE(__device) (\
 		(__device)->state != VENUS_STATE_DEINIT)
 
-static int venus_hfi_power_enable(void *dev);
+static int __venus_hfi_power_enable(struct venus_hfi_device *device);
 
 static inline int venus_hfi_clk_gating_off(struct venus_hfi_device *device);
 
-static int venus_hfi_power_enable(void *dev);
+static int __venus_hfi_power_enable(struct venus_hfi_device *device);
 
 static inline int venus_hfi_prepare_enable_clks(
 	struct venus_hfi_device *device);
@@ -453,7 +453,7 @@ static int venus_hfi_alloc(struct venus_hfi_device *dev, void *mem,
 	vmem = (struct vidc_mem_addr *)mem;
 	dprintk(VIDC_INFO, "start to alloc: size:%d, Flags: %d", size, flags);
 
-	venus_hfi_power_enable(dev);
+	__venus_hfi_power_enable(dev);
 
 	alloc = msm_smem_alloc(dev->hal_client, size, align, flags, usage, 1);
 	dprintk(VIDC_DBG, "Alloc done");
@@ -485,7 +485,7 @@ static void venus_hfi_free(struct venus_hfi_device *dev, struct msm_smem *mem)
 		dprintk(VIDC_ERR, "invalid param %pK %pK\n", dev, mem);
 		return;
 	}
-	venus_hfi_power_enable(dev);
+	__venus_hfi_power_enable(dev);
 	msm_smem_free(dev->hal_client, mem);
 }
 
@@ -1427,10 +1427,17 @@ err_scale_buses:
 	return rc;
 }
 
-static int venus_hfi_power_enable(void *dev)
+/**
+ * __venus_hfi_power_enable() - switch power and clocks of the core on
+ * @device:	the core
+ *
+ * For the functions that make and free the queues: the core isn't in use then, and the one that frees them holds write_lock already.
+ *
+ * Return: 0 or an error
+ */
+static int __venus_hfi_power_enable(struct venus_hfi_device *device)
 {
 	int rc = 0;
-	struct venus_hfi_device *device = dev;
 	if (!device) {
 		dprintk(VIDC_ERR, "Invalid params: %pK\n", device);
 		return -EINVAL;
@@ -1450,6 +1457,30 @@ static int venus_hfi_power_enable(void *dev)
 
 fail_power_on:
 	mutex_unlock(&device->clk_pwr_lock);
+	return rc;
+}
+
+/**
+ * venus_hfi_power_enable() - the same for the rest of the driver
+ * @dev:	the core
+ *
+ * Waking the core sends it a command, which needs write_lock.
+ *
+ * Return: 0 or an error
+ */
+static int venus_hfi_power_enable(void *dev)
+{
+	struct venus_hfi_device *device = dev;
+	int rc;
+
+	if (!device) {
+		dprintk(VIDC_ERR, "Invalid params: %pK\n", device);
+		return -EINVAL;
+	}
+
+	mutex_lock(&device->write_lock);
+	rc = __venus_hfi_power_enable(device);
+	mutex_unlock(&device->write_lock);
 	return rc;
 }
 
@@ -2050,15 +2081,19 @@ static int venus_hfi_core_release(void *device)
 	}
 	if (dev->hal_client) {
 		cancel_delayed_work_sync(&venus_hfi_pm_work);
+		/* If the core sleeps, this wakes it and gives it its memory back: a command, so with write_lock */
+		mutex_lock(&dev->write_lock);
 		mutex_lock(&dev->clk_pwr_lock);
 		rc = venus_hfi_clk_gating_off(device);
 		if (rc) {
 			dprintk(VIDC_ERR,
 					"%s : Clock enable failed\n", __func__);
 			mutex_unlock(&dev->clk_pwr_lock);
+			mutex_unlock(&dev->write_lock);
 			return -EIO;
 		}
 		mutex_unlock(&dev->clk_pwr_lock);
+		mutex_unlock(&dev->write_lock);
 		if (dev->state != VENUS_STATE_DEINIT) {
                     rc = __unset_free_ocmem(dev);
                     if (rc)
@@ -2066,12 +2101,14 @@ static int venus_hfi_core_release(void *device)
                                 "Failed in unset_free_ocmem() in %s, rc : %d\n",
                                 __func__, rc);
                 }
-                mutex_lock(&dev->clk_pwr_lock);
+		mutex_lock(&dev->write_lock);
+		mutex_lock(&dev->clk_pwr_lock);
                 rc = venus_hfi_clk_gating_off(device);
 		if (rc) {
 			dprintk(VIDC_ERR,
 					"%s : Clock enable failed\n", __func__);
 			mutex_unlock(&dev->clk_pwr_lock);
+			mutex_unlock(&dev->write_lock);
 			return -EIO;
 		}
 		venus_hfi_write_register(dev,
@@ -2080,6 +2117,7 @@ static int venus_hfi_core_release(void *device)
 			disable_irq_nosync(dev->hal_data->irq);
 		dev->intr_status = 0;
 		mutex_unlock(&dev->clk_pwr_lock);
+		mutex_unlock(&dev->write_lock);
 	}
 
 	VENUS_SET_STATE(dev, VENUS_STATE_DEINIT);
