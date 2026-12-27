@@ -83,12 +83,16 @@ out:
 	up_timer = 0;
 }
 
-/* Iterate through online CPUs and take offline the lowest loaded one */
+/*
+ * Take one CPU offline: the one with the highest plug_threshold or, if they are all the same, the last one.
+ *
+ * It used to be the one with the lowest frequency, so any of them. Android allows its background apps CPUs 0 and 1 only: with CPU 1 offline, all
+ * of them were squeezed onto CPU 0, next to nearly all interrupts, while CPUs 2 and 3 had nothing to do.
+ */
 static inline void down_one(void)
 {
 	unsigned int cpu;
 	unsigned int l_cpu = 0;
-	unsigned int l_freq = ~0;
 	unsigned int p_cpu = 0;
 	unsigned int p_thres = 0;
 	bool all_equal = false;
@@ -110,14 +114,7 @@ static inline void down_one(void)
 			all_equal = false;
 		}
 		
-		if (cpu) {
-			unsigned int cur = cpufreq_quick_get(cpu);
-
-			if (l_freq > cur) {
-				l_freq = cur;
-				l_cpu = cpu;
-			}
-		}
+		l_cpu = cpu;
 	}
 
 	if (all_equal)
@@ -201,19 +198,21 @@ static void load_timer(struct work_struct *work)
 }
 
 #ifdef CONFIG_STATE_NOTIFIER
+/* The screen went off: leave max_cores_screenoff CPUs online. The last ones go first, see down_one(). */
 static void blu_plug_suspend(void)
 {
 	int cpu;
 
 	cancel_delayed_work_sync(&dyn_work);
 
-	for_each_possible_cpu(cpu) {
-		if (cpu != 0 && cpu_online(cpu)
+	for (cpu = num_possible_cpus() - 1; cpu > 0; cpu--) {
+		if (cpu_online(cpu)
 			&& num_online_cpus() > max_cores_screenoff)
 			cpu_down(cpu);
 	}
 }
 
+/* The screen is on again: bring all CPUs online and go on measuring the load. */
 static void blu_plug_resume(void)
 {
 	up_all();
