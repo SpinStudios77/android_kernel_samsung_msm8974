@@ -705,14 +705,15 @@ void mdss_dsi_samsung_panel_reset(struct mdss_panel_data *pdata, int enable)
 		}
 #else
 		if (gpio_is_valid(ctrl_pdata->rst_gpio)) {
+			/* Not msleep(): with HZ=100 that takes nearly 30 ms each time. */
 			gpio_set_value((ctrl_pdata->rst_gpio), 1);
-			msleep(20);
+			usleep_range(20000, 20500);
 			wmb();
 			gpio_set_value((ctrl_pdata->rst_gpio), 0);
 			udelay(200);
 			wmb();
 			gpio_set_value((ctrl_pdata->rst_gpio), 1);
-			msleep(20);
+			usleep_range(20000, 20500);
 			wmb();
 		}
 		if (gpio_is_valid(ctrl_pdata->disp_en_gpio)) {

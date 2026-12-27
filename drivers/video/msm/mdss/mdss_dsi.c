@@ -1129,7 +1129,8 @@ int mdss_dsi_on(struct mdss_panel_data *pdata)
 	defined(CONFIG_FB_MSM_MIPI_SAMSUNG_OCTA_VIDEO_HD_PANEL)
 	mdelay(1);
 #else
-	msleep(20);
+	/* Not msleep(): with HZ=100 that takes nearly 30 ms, and the user waits for the picture. */
+	usleep_range(20000, 20500);
 #endif
 	/* LP11 */
 
