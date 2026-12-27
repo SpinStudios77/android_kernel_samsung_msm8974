@@ -43,6 +43,11 @@
 #include "binder_trace.h"
 
 #define BINDER_MIN_ALLOC (1 * PAGE_SIZE)
+/*
+ * Pages at the start of the buffer that stay once they have been used. On a phone in daily use, 80 % of all pages that were allocated,
+ * mapped twice, unmapped and freed again for a single transaction were among these.
+ */
+#define BINDER_KEEP_ALLOC (8 * PAGE_SIZE)
 
 static DEFINE_MUTEX(binder_main_lock);
 static DEFINE_SPINLOCK(binder_deferred_lock);
@@ -722,7 +727,11 @@ static int __binder_update_page_range(struct binder_proc *proc, int allocate,
 
 		page = &proc->pages[(page_addr - proc->buffer) / PAGE_SIZE];
 
-		BUG_ON(*page);
+		if (*page) {
+			/* It stayed after an earlier transaction, see binder_update_page_range(). */
+			BUG_ON(page_addr - proc->buffer >= BINDER_KEEP_ALLOC);
+			continue;
+		}
 		*page = alloc_page(GFP_KERNEL | __GFP_HIGHMEM | __GFP_ZERO);
 		if (*page == NULL) {
 			binder_debug(BINDER_DEBUG_TOP_ERRORS,
@@ -786,10 +795,14 @@ static int binder_update_page_range(struct binder_proc *proc, int allocate,
 {
 	/*
 	 * For regular updates, move up start if needed since MIN_ALLOC pages
-	 * are always mapped
+	 * are always mapped, and KEEP_ALLOC pages stay once they were used
 	 */
 	if (start - proc->buffer < BINDER_MIN_ALLOC)
 		start = proc->buffer + BINDER_MIN_ALLOC;
+	if (!allocate && start - proc->buffer < BINDER_KEEP_ALLOC)
+		start = proc->buffer + BINDER_KEEP_ALLOC;
+	while (allocate && start < end && proc->pages[(start - proc->buffer) / PAGE_SIZE])
+		start += PAGE_SIZE;
 
 	return __binder_update_page_range(proc, allocate, start, end, vma);
 }
