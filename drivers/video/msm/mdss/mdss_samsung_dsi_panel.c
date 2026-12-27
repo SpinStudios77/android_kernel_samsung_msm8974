@@ -1893,6 +1893,26 @@ static void panel_hz_apply(void)
 	pr_info("%s: %d Hz, register 0x%x, factory 0x%x\n", __func__, panel_hz, current_ldi_fps, current_ldi_fps_otp);
 }
 
+/**
+ * panel_hz_tell() - let the others know the refresh rate
+ *
+ * The display controller uses it for its line counter the next time it is set up, and to know how fast it has to send a picture. Android's hardware
+ * composer only asks for it when it starts, so another rate needs a restart of Android's upper part to look right.
+ */
+static void panel_hz_tell(void)
+{
+	static int factory_refx100;
+	struct mdss_panel_info *info;
+
+	if (!msd.pdata)
+		return;
+	info = &msd.pdata->panel_info;
+	if (!factory_refx100)
+		factory_refx100 = info->te.refx100;
+	info->mipi.frame_rate = panel_hz;
+	info->te.refx100 = panel_hz == PANEL_HZ_FACTORY ? factory_refx100 : panel_hz * 100;
+}
+
 /** panel_hz_show() - refresh_rate: wanted rate, register now and from the factory, last measurement (register, mHz). Return: length of the text */
 static ssize_t panel_hz_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1907,6 +1927,7 @@ static ssize_t panel_hz_store(struct device *dev, struct device_attribute *attr,
 	if (kstrtoint(buf, 0, &hz) || hz < PANEL_HZ_MIN || hz > PANEL_HZ_MAX)
 		return -EINVAL;
 	panel_hz = hz;
+	panel_hz_tell();
 	if (msd.mfd && msd.mfd->resume_state == MIPI_RESUME_STATE)
 		panel_hz_apply();
 	return size;
