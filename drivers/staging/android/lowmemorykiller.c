@@ -81,7 +81,7 @@ static int lmk_fast_run = 1;
  * to throw out files. But the number of major faults shows it.
  */
 static unsigned int storm_faults = 400;		/* major faults per second that count as a storm, 0: never */
-static unsigned int storm_percent = 200;	/* minfree for background apps during a storm, in percent of the usual one */
+static unsigned int storm_percent = 300;	/* minfree for background apps during a storm, in percent of the usual one */
 static unsigned int storm_seen;			/* how often one began */
 #define STORM_ADJ	900			/* background apps: Android's CACHED_APP_MIN_ADJ and above */
 #define STORM_WINDOW	(HZ / 2)
