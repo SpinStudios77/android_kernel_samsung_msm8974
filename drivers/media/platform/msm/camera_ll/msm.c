@@ -39,6 +39,9 @@ static struct msm_queue_head *msm_session_q;
 /* config node envent queue */
 static struct v4l2_fh  *msm_eventq;
 spinlock_t msm_eventq_lock;
+/* Whether the daemon has subscribed to events: from then on it gets those that are sent. Protected by msm_eventq_lock. */
+static bool msm_daemon_listens;
+static DECLARE_WAIT_QUEUE_HEAD(msm_daemon_wait);
 
 static struct pid *msm_pid;
 spinlock_t msm_pid_lock;
@@ -712,7 +715,18 @@ static int msm_unsubscribe_event(struct v4l2_fh *fh,
 static int msm_subscribe_event(struct v4l2_fh *fh,
 	struct v4l2_event_subscription *sub)
 {
-	return v4l2_event_subscribe(fh, sub, 5);
+	unsigned long flags;
+	int rc = v4l2_event_subscribe(fh, sub, 5);
+
+	if (rc)
+		return rc;
+
+	spin_lock_irqsave(&msm_eventq_lock, flags);
+	if (fh == msm_eventq)
+		msm_daemon_listens = true;
+	spin_unlock_irqrestore(&msm_eventq_lock, flags);
+	wake_up_all(&msm_daemon_wait);
+	return 0;
 }
 
 static const struct v4l2_ioctl_ops g_msm_ioctl_ops = {
@@ -752,6 +766,37 @@ static void msm_print_event_error(struct v4l2_event *event)
 /* something seriously wrong if msm_close is triggered
  *   !!! user space imaging server is shutdown !!!
  */
+/**
+ * msm_wait_for_daemon() - wait until the camera daemon listens
+ * @timeout: at most, in ms
+ *
+ * After it was started, for example because the last one died, it needs about a second. An event that is sent before that is lost.
+ *
+ * Return: 0, -ENODEV if there is no daemon, -ERESTARTSYS if a signal came
+ */
+int msm_wait_for_daemon(int timeout)
+{
+	long rc = wait_event_interruptible_timeout(msm_daemon_wait,
+			ACCESS_ONCE(msm_daemon_listens), msecs_to_jiffies(timeout));
+
+	if (rc < 0)
+		return rc;
+	return rc ? 0 : -ENODEV;
+}
+
+/**
+ * msm_kill_daemon() - end a camera daemon that doesn't answer; init starts it again
+ */
+void msm_kill_daemon(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&msm_pid_lock, flags);
+	if (msm_pid)
+		kill_pid(msm_pid, SIGKILL, 1);
+	spin_unlock_irqrestore(&msm_pid_lock, flags);
+}
+
 int msm_post_event(struct v4l2_event *event, int timeout)
 {
 	int rc = 0;
@@ -774,9 +819,8 @@ int msm_post_event(struct v4l2_event *event, int timeout)
 		pr_err("%s:%d failed\n", __func__, __LINE__);
 		return -ENODEV;
 	}
-	spin_unlock_irqrestore(&msm_eventq_lock, flags);
-
 	vdev = msm_eventq->vdev;
+	spin_unlock_irqrestore(&msm_eventq_lock, flags);
 
 	/* send to imaging server and wait for ACK */
 	session = msm_queue_find(msm_session_q, struct msm_session,
@@ -874,6 +918,7 @@ static int msm_close(struct file *filep)
 
 	spin_lock_irqsave(&msm_eventq_lock, flags);
 	msm_eventq = NULL;
+	msm_daemon_listens = false;
 	spin_unlock_irqrestore(&msm_eventq_lock, flags);
 	v4l2_fh_release(filep);
 

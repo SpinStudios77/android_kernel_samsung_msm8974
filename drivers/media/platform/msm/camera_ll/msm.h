@@ -105,6 +105,8 @@ struct msm_session {
 
 int msm_cam_get_module_init_status(void);
 int msm_module_init_status(void);
+int msm_wait_for_daemon(int timeout);
+void msm_kill_daemon(void);
 int msm_post_event(struct v4l2_event *event, int timeout);
 int  msm_create_session(unsigned int session, struct video_device *vdev);
 int msm_destroy_session(unsigned int session_id);
