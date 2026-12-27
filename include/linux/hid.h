@@ -970,5 +970,21 @@ do {									\
 
 #endif /* __KERNEL__ */
 
+#ifdef __KERNEL__
+extern struct hid_ll_driver usb_hid_driver;
+
+/**
+ * hid_is_usb() - Is a device really plugged in?
+ * @hdev: the device
+ *
+ * Its bus isn't enough: a device from uhid can say BUS_USB, but has no USB
+ * interface. Return: true if to_usb_interface(hdev->dev.parent) is allowed.
+ */
+static inline bool hid_is_usb(struct hid_device *hdev)
+{
+	return hdev->ll_driver == &usb_hid_driver;
+}
+#endif
+
 #endif
 

@@ -645,6 +645,9 @@ void usbhid_submit_report(struct hid_device *hid, struct hid_report *report, uns
 	struct usbhid_device *usbhid = hid->driver_data;
 	unsigned long flags;
 
+	if (!hid_is_usb(hid))
+		return;
+
 	spin_lock_irqsave(&usbhid->lock, flags);
 	__usbhid_submit_report(hid, report, dir);
 	spin_unlock_irqrestore(&usbhid->lock, flags);
@@ -710,6 +713,9 @@ static int usb_hidinput_input_event(struct input_dev *dev, unsigned int type, un
 int usbhid_wait_io(struct hid_device *hid)
 {
 	struct usbhid_device *usbhid = hid->driver_data;
+
+	if (!hid_is_usb(hid))
+		return -EIO;
 
 	if (!wait_event_timeout(usbhid->wait,
 				(!test_bit(HID_CTRL_RUNNING, &usbhid->iofl) &&
@@ -1246,7 +1252,7 @@ static int usbhid_power(struct hid_device *hid, int lvl)
 	return r;
 }
 
-static struct hid_ll_driver usb_hid_driver = {
+struct hid_ll_driver usb_hid_driver = {
 	.parse = usbhid_parse,
 	.start = usbhid_start,
 	.stop = usbhid_stop,

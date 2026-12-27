@@ -136,12 +136,19 @@ static int sixaxis_usb_output_raw_report(struct hid_device *hid, __u8 *buf,
  */
 static int sixaxis_set_operational_usb(struct hid_device *hdev)
 {
-	struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
-	struct usb_device *dev = interface_to_usbdev(intf);
-	__u16 ifnum = intf->cur_altsetting->desc.bInterfaceNumber;
+	struct usb_interface *intf;
+	struct usb_device *dev;
+	__u16 ifnum;
 	int ret;
-	char *buf = kmalloc(18, GFP_KERNEL);
+	char *buf;
 
+	if (!hid_is_usb(hdev))
+		return 0;
+
+	intf = to_usb_interface(hdev->dev.parent);
+	dev = interface_to_usbdev(intf);
+	ifnum = intf->cur_altsetting->desc.bInterfaceNumber;
+	buf = kmalloc(18, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -194,7 +201,8 @@ static int sony_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	}
 
 	if (sc->quirks & SIXAXIS_CONTROLLER_USB) {
-		hdev->hid_output_raw_report = sixaxis_usb_output_raw_report;
+		if (hid_is_usb(hdev))
+			hdev->hid_output_raw_report = sixaxis_usb_output_raw_report;
 		ret = sixaxis_set_operational_usb(hdev);
 	}
 	else if (sc->quirks & SIXAXIS_CONTROLLER_BT)

@@ -742,9 +742,13 @@ static int logi_dj_raw_event(struct hid_device *hdev,
 static int logi_dj_probe(struct hid_device *hdev,
 			 const struct hid_device_id *id)
 {
-	struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
+	struct usb_interface *intf;
 	struct dj_receiver_dev *djrcv_dev;
 	int retval;
+
+	if (!hid_is_usb(hdev))
+		return -EINVAL;
+	intf = to_usb_interface(hdev->dev.parent);
 
 	if (is_dj_device((struct dj_device *)hdev->driver_data))
 		return -ENODEV;

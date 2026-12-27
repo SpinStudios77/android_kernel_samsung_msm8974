@@ -2591,6 +2591,9 @@ static int picolcd_probe(struct hid_device *hdev,
 	struct picolcd_data *data;
 	int error = -ENOMEM;
 
+	if (!hid_is_usb(hdev))
+		return -EINVAL;
+
 	dbg_hid(PICOLCD_NAME " hardware probe...\n");
 
 	/*

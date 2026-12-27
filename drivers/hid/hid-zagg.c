@@ -103,8 +103,11 @@ static int zagg_kbd_mouse_input_mapping(struct hid_device *hdev,
 	struct hid_input *hi, struct hid_field *field, struct hid_usage *usage,
 	unsigned long **bit, int *max)
 {
-	struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
-	unsigned short ifnum = intf->cur_altsetting->desc.bInterfaceNumber;
+	unsigned short ifnum;
+
+	if (!hid_is_usb(hdev))
+		return 0;
+	ifnum = to_usb_interface(hdev->dev.parent)->cur_altsetting->desc.bInterfaceNumber;
 
 	if (1 != ifnum || HID_UP_CONSUMER != (usage->hid & HID_USAGE_PAGE))
 		return 0;
