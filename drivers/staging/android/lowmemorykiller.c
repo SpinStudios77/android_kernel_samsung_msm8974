@@ -75,6 +75,58 @@ static int lowmem_minfree[6] = {
 static int lowmem_minfree_size = 4;
 static int lmk_fast_run = 1;
 
+/*
+ * Storm of reading: apps hold so much memory that the files the phone works with no longer fit into the rest. They are thrown out and read back in
+ * all the time. minfree only looks at the size of the cache, which can be well above its limit then, and vmpressure sees nothing because it is easy
+ * to throw out files. But the number of major faults shows it.
+ */
+static unsigned int storm_faults = 400;		/* major faults per second that count as a storm, 0: never */
+static unsigned int storm_percent = 200;	/* minfree for background apps during a storm, in percent of the usual one */
+static unsigned int storm_seen;			/* how often one began */
+#define STORM_ADJ	900			/* background apps: Android's CACHED_APP_MIN_ADJ and above */
+#define STORM_WINDOW	(HZ / 2)
+#define STORM_HOLD	(2 * HZ)
+
+/**
+ * lowmem_storm() - is there a storm of reading?
+ *
+ * Counts the major faults over half a second. Once it was too many, it stays a storm for two more seconds.
+ *
+ * Return: true if so
+ */
+static bool lowmem_storm(void)
+{
+	static DEFINE_SPINLOCK(lock);
+	static unsigned long since, until, last;
+	static bool storm;
+	unsigned long now = jiffies, sum = 0;
+	int cpu;
+
+	if (!storm_faults)
+		return false;
+	if (!time_after(now, since + STORM_WINDOW) || !spin_trylock(&lock))
+		return storm;
+
+	if (time_after(now, since + STORM_WINDOW)) {
+		for_each_possible_cpu(cpu)
+			sum += per_cpu(vm_event_states, cpu).event[PGMAJFAULT];
+		/* After a long break the average says nothing about now */
+		if (since && time_before(now, since + 4 * STORM_WINDOW) &&
+		    (sum - last) * HZ / (now - since) >= storm_faults) {
+			if (!storm)
+				storm_seen++;
+			storm = true;
+			until = now + STORM_HOLD;
+		} else if (storm && time_after(now, until)) {
+			storm = false;
+		}
+		last = sum;
+		since = now;
+	}
+	spin_unlock(&lock);
+	return storm;
+}
+
 static unsigned long lowmem_deathpending_timeout;
 
 #define lowmem_print(level, x...)			\
@@ -381,6 +433,7 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 	int ret = 0;
 	short min_score_adj = OOM_SCORE_ADJ_MAX + 1;
 	int minfree = 0;
+	bool storm;
 	int selected_tasksize = 0;
 	int selected_oom_score_adj;
 	int array_size = ARRAY_SIZE(lowmem_adj);
@@ -410,8 +463,11 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 		array_size = lowmem_adj_size;
 	if (lowmem_minfree_size < array_size)
 		array_size = lowmem_minfree_size;
+	storm = lowmem_storm();
 	for (i = 0; i < array_size; i++) {
 		minfree = lowmem_minfree[i];
+		if (storm && lowmem_adj[i] >= STORM_ADJ)
+			minfree = minfree * storm_percent / 100;
 		if (other_free < minfree && other_file < minfree) {
 			min_score_adj = lowmem_adj[i];
 			break;
@@ -666,6 +722,9 @@ module_param_array_named(minfree, lowmem_minfree, uint, &lowmem_minfree_size,
 			 S_IRUGO | S_IWUSR);
 module_param_named(debug_level, lowmem_debug_level, uint, S_IRUGO | S_IWUSR);
 module_param_named(lmk_fast_run, lmk_fast_run, int, S_IRUGO | S_IWUSR);
+module_param(storm_faults, uint, S_IRUGO | S_IWUSR);
+module_param(storm_percent, uint, S_IRUGO | S_IWUSR);
+module_param(storm_seen, uint, S_IRUGO);
 
 module_init(lowmem_init);
 module_exit(lowmem_exit);
