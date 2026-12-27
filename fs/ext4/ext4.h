@@ -1695,28 +1695,35 @@ static inline __le16 ext4_rec_len_to_disk(unsigned len, unsigned blocksize)
 #define DX_HASH_HALF_MD4_UNSIGNED	4
 #define DX_HASH_TEA_UNSIGNED		5
 
+/**
+ * ext4_chksum() - checksum of a piece of metadata
+ * @sbi:	the file system
+ * @crc:	start value
+ * @address:	the piece
+ * @length:	bytes
+ *
+ * The memory for the descriptor also holds the state of the checksum, behind the descriptor itself.
+ *
+ * Return: the checksum
+ */
 static inline u32 ext4_chksum(struct ext4_sb_info *sbi, u32 crc,
 			      const void *address, unsigned int length)
 {
-/*
-	struct {
-		struct shash_desc shash;
-		char ctx[crypto_shash_descsize(sbi->s_chksum_driver)];
-	} desc;
-*/
-	char desc[sizeof(struct shash_desc) + crypto_shash_descsize(sbi->s_chksum_driver)
-		+ CRYPTO_MINALIGN] CRYPTO_MINALIGN_ATTR;
+	char desc[sizeof(struct shash_desc) + sizeof(u32) + CRYPTO_MINALIGN] CRYPTO_MINALIGN_ATTR;
 	struct shash_desc *shash = (struct shash_desc *)desc;
+	u32 *state = shash_desc_ctx(shash);
 	int err;
+
+	BUG_ON(crypto_shash_descsize(sbi->s_chksum_driver) != sizeof(u32));
 
 	shash->tfm = sbi->s_chksum_driver;
 	shash->flags = 0;
-	*(u32 *)desc = crc;
+	*state = crc;
 
 	err = crypto_shash_update(shash, address, length);
 	BUG_ON(err);
 
-	return *(u32 *)desc;
+	return *state;
 }
 
 #ifdef __KERNEL__
