@@ -87,6 +87,7 @@ struct kgsl_pwr_constraint {
  * @bus_table - the table of bandwidths
  * @bus_row - the row of it for each level, as its voltage allows
  * @voltage_fallback - the GPU hung, so it has the factory's voltages again
+ * @hung_fast - the GPU was faster than the factory intended when it hung
  * @fallback_work - restores the factory's voltages
  */
 
@@ -125,6 +126,7 @@ struct kgsl_pwrctrl {
 	struct msm_bus_scale_pdata *bus_table;
 	unsigned int bus_row[KGSL_MAX_PWRLEVELS];
 	bool voltage_fallback;
+	bool hung_fast;
 	struct work_struct fallback_work;
 };
 

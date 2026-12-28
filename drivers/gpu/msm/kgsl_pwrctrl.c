@@ -1172,7 +1172,7 @@ static void voltage_fallback_work(struct work_struct *work)
 		KGSL_PWR_ERR(device,
 			"the GPU hung with less voltage than the factory gives it, so it gets the factory's voltages again\n");
 	}
-	if (may_overclock(pwr)) {
+	if (pwr->hung_fast && may_overclock(pwr)) {
 		kgsl_mutex_lock(&device->mutex, &device->mutex_owner);
 		set_user_max(device, factory_max_level(pwr));
 		kgsl_mutex_unlock(&device->mutex, &device->mutex_owner);
@@ -1186,13 +1186,20 @@ static void voltage_fallback_work(struct work_struct *work)
  * @device: the GPU
  *
  * That may be the fault of an app, or of a voltage that is too low or a speed
- * that is too high for this chip. Nobody can tell, so the factory's voltages and
- * its fastest speed come back in all cases.
+ * that is too high for this chip. Nobody can tell, so the factory's voltages come
+ * back in all cases. Its fastest speed only does if the GPU was faster than that
+ * when it hung: a hang at 400 MHz says nothing about 600 MHz.
  */
 void kgsl_pwrctrl_gpu_hung(struct kgsl_device *device)
 {
-	if (factory_voltages(NULL) || may_overclock(&device->pwrctrl))
-		schedule_work(&device->pwrctrl.fallback_work);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	pwr->hung_fast = pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq >
+				FACTORY_MAX_SPEED;
+	KGSL_PWR_ERR(device, "the GPU hung at %u MHz\n",
+		pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq / 1000000);
+	if (factory_voltages(NULL) || (pwr->hung_fast && may_overclock(pwr)))
+		schedule_work(&pwr->fallback_work);
 }
 
 /**
