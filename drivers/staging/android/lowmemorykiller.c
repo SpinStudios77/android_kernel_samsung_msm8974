@@ -79,9 +79,12 @@ static int lmk_fast_run = 1;
  * Storm of reading: apps hold so much memory that the files the phone works with no longer fit into the rest. They are thrown out and read back in
  * all the time. minfree only looks at the size of the cache, which can be well above its limit then, and vmpressure sees nothing because it is easy
  * to throw out files. But the number of major faults shows it.
+ *
+ * An app that starts also causes hundreds of them, with enough memory left. So the limits must not grow much: with 300 percent, up to 7 of 10 small
+ * apps were gone when the user came back to them, with 160 percent hardly any, and with 16 large apps it is as fast (21 s for the last eight, without this 79 s).
  */
 static unsigned int storm_faults = 400;		/* major faults per second that count as a storm, 0: never */
-static unsigned int storm_percent = 300;	/* minfree for background apps during a storm, in percent of the usual one */
+static unsigned int storm_percent = 160;	/* minfree for background apps during a storm, in percent of the usual one */
 static unsigned int storm_seen;			/* how often one began */
 #define STORM_ADJ	900			/* background apps: Android's CACHED_APP_MIN_ADJ and above */
 #define STORM_WINDOW	(HZ / 2)
