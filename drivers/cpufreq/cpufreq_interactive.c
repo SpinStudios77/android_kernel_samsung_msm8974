@@ -118,6 +118,12 @@ static int boostpulse_duration_val = DEFAULT_MIN_SAMPLE_TIME;
 /* End time of boost pulse in ktime converted to usecs */
 static u64 boostpulse_endtime;
 
+/* Lowest speed in kHz until frame_boost_end (ktime in usecs), see frame_boost_set() */
+static unsigned int frame_boost_freq;
+static u64 frame_boost_end;
+static DEFINE_SPINLOCK(frame_boost_lock);
+#define FRAME_BOOST_MAX_MS 3000
+
 /*
  * Max additional time to wait in idle, beyond timer_rate, at speeds above
  * minimum before wakeup to reduce speed, or -1 if unnecessary.
@@ -568,7 +574,7 @@ static void cpufreq_interactive_timer(unsigned long data)
 	unsigned int loadadjfreq;
 	unsigned int index;
 	unsigned long flags;
-	bool boosted;
+	bool boosted, frame_boosted;
 	unsigned long mod_min_sample_time;
 	int i, max_load;
 	unsigned int max_freq;
@@ -620,6 +626,7 @@ static void cpufreq_interactive_timer(unsigned long data)
 	cpu_load = loadadjfreq / pcpu->target_freq;
 	pcpu->prev_load = cpu_load;
 	boosted = boost_val || now < boostpulse_endtime;
+	frame_boosted = now < frame_boost_end;
 
 #ifdef CONFIG_SEC_PM
 	pcpu->policy->util = cpu_load;
@@ -660,7 +667,17 @@ static void cpufreq_interactive_timer(unsigned long data)
 		}
 	}
 
-	if (pcpu->target_freq >= hispeed_freq &&
+	/* Android is waiting for a frame or an app: not slower than it asked for */
+	if (frame_boosted) {
+		unsigned int least = min(frame_boost_freq, pcpu->policy->max);
+
+		if (new_freq > least)
+			frame_boosted = false;
+		else
+			new_freq = least;
+	}
+
+	if (!frame_boosted && pcpu->target_freq >= hispeed_freq &&
 	    new_freq > pcpu->target_freq &&
 	    now - pcpu->hispeed_validate_time <
 	    freq_to_above_hispeed_delay(pcpu->target_freq)) {
@@ -711,7 +728,7 @@ static void cpufreq_interactive_timer(unsigned long data)
 	 * (or the indefinite boost is turned off).
 	 */
 
-	if (!boosted || new_freq > hispeed_freq) {
+	if (!frame_boosted && (!boosted || new_freq > hispeed_freq)) {
 		pcpu->floor_freq = new_freq;
 		pcpu->floor_validate_time = now;
 	}
@@ -1350,6 +1367,97 @@ static ssize_t store_timer_slack(
 }
 
 define_one_global_rw(timer_slack);
+
+/**
+ * frame_boost_set() - Raise the speed of all cores at once for a short time
+ * @val: "kHz ms", or "0 0" to end it early
+ * @kp:  the parameter
+ *
+ * The governor looks at the load every timer_rate and goes up step by step,
+ * which takes longer than a frame of the display lasts. Android knows that an
+ * app is starting or that a frame is late: its power service writes here, so
+ * that the cores are fast from the beginning. A boost that is running isn't
+ * shortened or slowed down by a weaker one. The speed limits of the user and
+ * of the thermal protection still count, and only cores with this governor
+ * are concerned.
+ *
+ * Return: 0, or -EINVAL if @val can't be understood or is too long.
+ */
+static int frame_boost_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int khz, ms, freq;
+	struct cpufreq_interactive_cpuinfo *pcpu;
+	unsigned long flags;
+	bool raised = false;
+	u64 now, end;
+	int i;
+
+	if (sscanf(val, "%u %u", &khz, &ms) != 2 || ms > FRAME_BOOST_MAX_MS)
+		return -EINVAL;
+
+	spin_lock_irqsave(&frame_boost_lock, flags);
+	now = ktime_to_us(ktime_get());
+	if (!khz || !ms) {
+		frame_boost_end = 0;
+		spin_unlock_irqrestore(&frame_boost_lock, flags);
+		return 0;
+	}
+
+	end = now + ms * USEC_PER_MSEC;
+	if (now < frame_boost_end) {
+		khz = max(khz, frame_boost_freq);
+		end = max(end, frame_boost_end);
+	}
+	frame_boost_freq = khz;
+	frame_boost_end = end;
+	spin_unlock_irqrestore(&frame_boost_lock, flags);
+
+	for_each_online_cpu(i) {
+		pcpu = &per_cpu(cpuinfo, i);
+		/* a core that is going away right now doesn't need it */
+		if (!down_read_trylock(&pcpu->enable_sem))
+			continue;
+
+		if (pcpu->governor_enabled) {
+			freq = min(khz, pcpu->policy->max);
+			spin_lock_irqsave(&speedchange_cpumask_lock, flags);
+			if (pcpu->target_freq < freq) {
+				pcpu->target_freq = freq;
+				pcpu->hispeed_validate_time = now;
+				cpumask_set_cpu(i, &speedchange_cpumask);
+				raised = true;
+			}
+			spin_unlock_irqrestore(&speedchange_cpumask_lock, flags);
+		}
+		up_read(&pcpu->enable_sem);
+	}
+
+	if (raised)
+		wake_up_process(speedchange_task);
+	return 0;
+}
+/**
+ * frame_boost_get() - Show the running boost
+ * @buffer: receives "kHz ms-left"
+ * @kp:     the parameter
+ *
+ * Return: length of the text.
+ */
+static int frame_boost_get(char *buffer, const struct kernel_param *kp)
+{
+	u64 now = ktime_to_us(ktime_get()), end = frame_boost_end;
+
+	if (now >= end)
+		return sprintf(buffer, "0 0");
+	return sprintf(buffer, "%u %u", frame_boost_freq,
+		       (unsigned int)div_u64(end - now, USEC_PER_MSEC));
+}
+
+static struct kernel_param_ops frame_boost_ops = {
+	.set = frame_boost_set,
+	.get = frame_boost_get,
+};
+module_param_cb(frame_boost, &frame_boost_ops, NULL, 0644);
 
 static ssize_t show_boost(struct kobject *kobj, struct attribute *attr,
 			  char *buf)
