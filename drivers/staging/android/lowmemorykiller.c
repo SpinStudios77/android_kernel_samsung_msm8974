@@ -32,6 +32,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -426,6 +427,35 @@ void tune_lmk_param(int *other_free, int *other_file, struct shrink_control *sc)
 	}
 }
 
+/**
+ * lowmem_zone_limit() - fit a limit to the memory that a request can use
+ * @minfree: the limit for the whole memory, in pages
+ * @gfp_mask: the request
+ *
+ * tune_lmk_param() only leaves the free memory and the file cache that the request can use. What the kernel needs for
+ * itself has to come from the lower zone, 0.5 of 2.9 GB here. Compared with the limits for everything, that zone
+ * always looks nearly empty: apps in the background, and even in use, were ended with 700 MB of file cache left, though
+ * they mostly lie in the upper zone. kswapd looks after all zones and keeps the whole limit.
+ *
+ * Return: the limit in pages, smaller if the request can't use all zones
+ */
+static int lowmem_zone_limit(int minfree, gfp_t gfp_mask)
+{
+	enum zone_type highest = gfp_zone(gfp_mask);
+	unsigned long all = 0, usable = 0;
+	struct zone *zone;
+
+	if (current_is_kswapd())
+		return minfree;
+	for_each_populated_zone(zone) {
+		all += zone->present_pages;
+		if (zone_idx(zone) <= highest)
+			usable += zone->present_pages;
+	}
+	/* Both are far below 2^20 pages, a limit is below 2^17 with the factor of a storm */
+	return all ? div_u64((u64)minfree * usable, all) : minfree;
+}
+
 static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 {
 	struct task_struct *tsk;
@@ -471,6 +501,7 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 		minfree = lowmem_minfree[i];
 		if (storm && lowmem_adj[i] >= STORM_ADJ)
 			minfree = minfree * storm_percent / 100;
+		minfree = lowmem_zone_limit(minfree, sc->gfp_mask);
 		if (other_free < minfree && other_file < minfree) {
 			min_score_adj = lowmem_adj[i];
 			break;
