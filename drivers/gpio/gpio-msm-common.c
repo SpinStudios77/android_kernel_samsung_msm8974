@@ -376,8 +376,8 @@ void msm_gpio_show_resume_irq(void)
 		intstat = __msm_gpio_get_intr_status(i);
 		if (intstat) {
 			irq = msm_gpio_to_irq(&msm_gpio.gpio_chip, i);
-#ifdef CONFIG_SEC_PM_DEBUG
 			log_wakeup_reason(irq);
+#ifdef CONFIG_SEC_PM_DEBUG
 			update_wakeup_reason_stats(irq);
 #endif
 		}

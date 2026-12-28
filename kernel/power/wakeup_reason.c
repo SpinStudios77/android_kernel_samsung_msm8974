@@ -26,6 +26,8 @@
 #include <linux/spinlock.h>
 #include <linux/notifier.h>
 #include <linux/suspend.h>
+#include <linux/ktime.h>
+#include <linux/hrtimer.h>
 
 
 #define MAX_WAKEUP_REASON_IRQS 32
@@ -33,6 +35,8 @@ static int irq_list[MAX_WAKEUP_REASON_IRQS];
 static int irq_count;
 static struct kobject *wakeup_reason;
 static spinlock_t resume_reason_lock;
+/* When the last sleep was prepared and when it was over: without and with the time asleep. */
+static ktime_t mono_before, mono_after, boot_before, boot_after;
 
 static ssize_t last_resume_reason_show(struct kobject *kobj, struct kobj_attribute *attr,
 		char *buf)
@@ -53,10 +57,31 @@ static ssize_t last_resume_reason_show(struct kobject *kobj, struct kobj_attribu
 	return buf_offset;
 }
 
+/**
+ * last_suspend_time_show() - how long the last attempt to sleep took, and how long the phone slept
+ *
+ * Android falls asleep less eagerly for a while if something keeps waking it after a moment. For that it needs both.
+ *
+ * Return: length of "<seconds to fall asleep and wake up> <seconds asleep>\n"
+ */
+static ssize_t last_suspend_time_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	struct timespec overhead, asleep;
+	unsigned long flags;
+
+	spin_lock_irqsave(&resume_reason_lock, flags);
+	overhead = ktime_to_timespec(ktime_sub(mono_after, mono_before));
+	asleep = ktime_to_timespec(ktime_sub(ktime_sub(boot_after, boot_before), ktime_sub(mono_after, mono_before)));
+	spin_unlock_irqrestore(&resume_reason_lock, flags);
+	return sprintf(buf, "%lu.%09lu %lu.%09lu\n", overhead.tv_sec, overhead.tv_nsec, asleep.tv_sec, asleep.tv_nsec);
+}
+
 static struct kobj_attribute resume_reason = __ATTR_RO(last_resume_reason);
+static struct kobj_attribute suspend_time = __ATTR_RO(last_suspend_time);
 
 static struct attribute *attrs[] = {
 	&resume_reason.attr,
+	&suspend_time.attr,
 	NULL,
 };
 static struct attribute_group attr_group = {
@@ -89,19 +114,34 @@ void log_wakeup_reason(int irq)
 	spin_unlock(&resume_reason_lock);
 }
 
-/* Detects a suspend and clears all the previous wake up reasons*/
-static int wakeup_reason_pm_event(struct notifier_block *notifier,
-		unsigned long pm_event, void *unused)
+/**
+ * wakeup_reason_pm_event() - before a sleep forget the last reasons, and note the time before and after it
+ * @notifier: not used
+ * @pm_event: what happens
+ * @unused: not used
+ *
+ * Return: NOTIFY_DONE
+ */
+static int wakeup_reason_pm_event(struct notifier_block *notifier, unsigned long pm_event, void *unused)
 {
+	const ktime_t mono = ktime_get(), boot = ktime_get_boottime();
+	unsigned long flags;
+
+	spin_lock_irqsave(&resume_reason_lock, flags);
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
-		spin_lock(&resume_reason_lock);
 		irq_count = 0;
-		spin_unlock(&resume_reason_lock);
+		mono_before = mono_after = mono;
+		boot_before = boot_after = boot;
+		break;
+	case PM_POST_SUSPEND:
+		mono_after = mono;
+		boot_after = boot;
 		break;
 	default:
 		break;
 	}
+	spin_unlock_irqrestore(&resume_reason_lock, flags);
 	return NOTIFY_DONE;
 }
 
