@@ -453,6 +453,11 @@ __und_usr:
 	@
 	adr	r9, BSYM(ret_from_exception)
 
+	@ Reading the instruction can fault: another CPU may have made its page
+	@ old or unmapped it since it was fetched. The fault handler only gets
+	@ the page back when it may sleep, so IRQs have to be on.
+	enable_irq
+
 	tst	r3, #PSR_T_BIT			@ Thumb mode?
 	bne	__und_usr_thumb
 	sub	r4, r2, #4			@ ARM instr at LR - 4
@@ -519,10 +524,14 @@ __und_usr_thumb:
 ENDPROC(__und_usr)
 
 /*
- * The out of line fixup for the ldrt instructions above.
+ * The out of line fixup for the ldrt instructions above. regs->ARM_pc points
+ * behind the instruction, for Thumb even into the middle of a 32-bit one, so go
+ * back to it: it is fetched and faults again, and the page comes back. Without
+ * that the instruction, e.g. a vpush after a context switch, was left out.
  */
 	.pushsection .fixup, "ax"
-4:	mov	pc, r9
+4:	str	r4, [sp, #S_PC]			@ retry the instruction
+	mov	pc, r9
 	.popsection
 	.pushsection __ex_table,"a"
 	.long	1b, 4b
