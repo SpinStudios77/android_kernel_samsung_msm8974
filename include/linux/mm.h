@@ -1554,6 +1554,25 @@ static inline unsigned long vm_end_gap(struct vm_area_struct *vma)
 	return vm_end;
 }
 
+/**
+ * struct vm_unmapped_area_info - what vm_unmapped_area_topdown() looks for
+ * @length: bytes
+ * @low_limit: lowest address of the free piece
+ * @high_limit: the end of the free piece must not be above this
+ * @align_mask: bits of the address that are given by @align_offset
+ * @align_offset: value of these bits
+ */
+struct vm_unmapped_area_info {
+	unsigned long length;
+	unsigned long low_limit;
+	unsigned long high_limit;
+	unsigned long align_mask;
+	unsigned long align_offset;
+};
+
+extern unsigned long
+vm_unmapped_area_topdown(struct vm_unmapped_area_info *info);
+
 static inline unsigned long vma_pages(struct vm_area_struct *vma)
 {
 	return (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;

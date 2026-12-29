@@ -322,6 +322,8 @@ out:
 }
 
 #ifdef DEBUG_MM_RB
+static unsigned long vma_compute_subtree_gap(struct vm_area_struct *vma);
+
 static int browse_rb(struct rb_root *root)
 {
 	int i = 0, j;
@@ -331,6 +333,13 @@ static int browse_rb(struct rb_root *root)
 	for (nd = rb_first(root); nd; nd = rb_next(nd)) {
 		struct vm_area_struct *vma;
 		vma = rb_entry(nd, struct vm_area_struct, vm_rb);
+		if (vma->rb_subtree_gap != vma_compute_subtree_gap(vma)) {
+			printk("gap %lx of %lx-%lx should be %lx\n",
+			       vma->rb_subtree_gap, vma->vm_start, vma->vm_end,
+			       vma_compute_subtree_gap(vma));
+			WARN_ON_ONCE(1);
+			vma->rb_subtree_gap = vma_compute_subtree_gap(vma);
+		}
 		if (vma->vm_start < prev)
 			printk("vm_start %lx prev %lx\n", vma->vm_start, prev), i = -1;
 		if (vma->vm_start < pend)
@@ -370,6 +379,82 @@ void validate_mm(struct mm_struct *mm)
 #else
 #define validate_mm(mm) do { } while (0)
 #endif
+
+/**
+ * vma_compute_subtree_gap() - Largest free piece below any area of a subtree
+ * @vma: the area at the top of the subtree
+ *
+ * Return: bytes, from the values of the two areas below and its own gap.
+ */
+static unsigned long vma_compute_subtree_gap(struct vm_area_struct *vma)
+{
+	unsigned long max = vm_start_gap(vma), other;
+
+	if (vma->vm_prev) {
+		other = vm_end_gap(vma->vm_prev);
+		max = max > other ? max - other : 0;
+	}
+	if (vma->vm_rb.rb_left) {
+		other = rb_entry(vma->vm_rb.rb_left, struct vm_area_struct,
+				 vm_rb)->rb_subtree_gap;
+		if (other > max)
+			max = other;
+	}
+	if (vma->vm_rb.rb_right) {
+		other = rb_entry(vma->vm_rb.rb_right, struct vm_area_struct,
+				 vm_rb)->rb_subtree_gap;
+		if (other > max)
+			max = other;
+	}
+	return max;
+}
+
+/**
+ * vma_gap_callback() - Set the value of one area, for the rbtree code
+ * @node: node of the area
+ * @data: not used
+ */
+static void vma_gap_callback(struct rb_node *node, void *data)
+{
+	struct vm_area_struct *vma = rb_entry(node, struct vm_area_struct,
+					      vm_rb);
+
+	vma->rb_subtree_gap = vma_compute_subtree_gap(vma);
+}
+
+/**
+ * vma_gap_update() - Correct the values after the gap below an area changed
+ * @vma: the area; its vm_start or the vm_end of the one before it changed
+ */
+static void vma_gap_update(struct vm_area_struct *vma)
+{
+	struct rb_node *node = &vma->vm_rb;
+
+	do {
+		unsigned long gap;
+
+		vma = rb_entry(node, struct vm_area_struct, vm_rb);
+		gap = vma_compute_subtree_gap(vma);
+		/* Then nothing changes further up either */
+		if (gap == vma->rb_subtree_gap)
+			break;
+		vma->rb_subtree_gap = gap;
+		node = rb_parent(node);
+	} while (node);
+}
+
+/**
+ * vma_rb_erase() - Take an area out of the tree
+ * @vma: the area
+ * @root: the tree
+ */
+static void vma_rb_erase(struct vm_area_struct *vma, struct rb_root *root)
+{
+	struct rb_node *deepest = rb_augment_erase_begin(&vma->vm_rb);
+
+	rb_erase(&vma->vm_rb, root);
+	rb_augment_erase_end(deepest, vma_gap_callback, NULL);
+}
 
 static struct vm_area_struct *
 find_vma_prepare(struct mm_struct *mm, unsigned long addr,
@@ -439,8 +524,16 @@ static unsigned long count_vma_pages_range(struct mm_struct *mm,
 void __vma_link_rb(struct mm_struct *mm, struct vm_area_struct *vma,
 		struct rb_node **rb_link, struct rb_node *rb_parent)
 {
+	vma->rb_subtree_gap = 0;
 	rb_link_node(&vma->vm_rb, rb_parent, rb_link);
 	rb_insert_color(&vma->vm_rb, &mm->mm_rb);
+	rb_augment_insert(&vma->vm_rb, vma_gap_callback, NULL);
+
+	/* The gap below the next area got smaller */
+	if (vma->vm_next)
+		vma_gap_update(vma->vm_next);
+	else
+		mm->highest_vm_end = vm_end_gap(vma);
 }
 
 static void __vma_link_file(struct vm_area_struct *vma)
@@ -520,7 +613,11 @@ __vma_unlink(struct mm_struct *mm, struct vm_area_struct *vma,
 	prev->vm_next = next;
 	if (next)
 		next->vm_prev = prev;
-	rb_erase(&vma->vm_rb, &mm->mm_rb);
+	vma_rb_erase(vma, &mm->mm_rb);
+	if (next)
+		vma_gap_update(next);
+	else
+		mm->highest_vm_end = vm_end_gap(prev);
 	if (mm->mmap_cache == vma)
 		mm->mmap_cache = prev;
 }
@@ -634,6 +731,11 @@ again:			remove_next = 1 + (end > next->vm_end);
 		next->vm_start += adjust_next << PAGE_SHIFT;
 		next->vm_pgoff += adjust_next;
 	}
+	vma_gap_update(vma);
+	if (vma->vm_next)
+		vma_gap_update(vma->vm_next);
+	else
+		mm->highest_vm_end = vm_end_gap(vma);
 
 	if (root) {
 		if (adjust_next)
@@ -1690,6 +1792,109 @@ fail:
 }
 #endif
 
+/**
+ * vm_unmapped_area_topdown() - Find the highest free piece of address space
+ * @info: size, limits and alignment
+ *
+ * Goes down the tree of areas and leaves out all parts that have no gap of the
+ * wanted size. Before, the search walked past one area after the other, which
+ * are thousands in a big app. The method is that of Linux 3.8 (Michel
+ * Lespinasse).
+ *
+ * Return: the address, or -ENOMEM.
+ */
+unsigned long vm_unmapped_area_topdown(struct vm_unmapped_area_info *info)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma, *other;
+	unsigned long length, low_limit, high_limit, gap_start, gap_end;
+
+	/* Enough to align the result in any case */
+	length = info->length + info->align_mask;
+	if (length < info->length)
+		return -ENOMEM;
+
+	/*
+	 * A gap [gap_start, gap_end) fits if gap_start <= high_limit,
+	 * gap_end >= low_limit and it is large enough.
+	 */
+	gap_end = info->high_limit;
+	if (gap_end < length)
+		return -ENOMEM;
+	high_limit = gap_end - length;
+	if (info->low_limit > high_limit)
+		return -ENOMEM;
+	low_limit = info->low_limit + length;
+
+	/* The gap above the highest area belongs to no node */
+	gap_start = mm->highest_vm_end;
+	if (gap_start <= high_limit)
+		goto found_highest;
+
+	if (RB_EMPTY_ROOT(&mm->mm_rb))
+		return -ENOMEM;
+	vma = rb_entry(mm->mm_rb.rb_node, struct vm_area_struct, vm_rb);
+	if (vma->rb_subtree_gap < length)
+		return -ENOMEM;
+
+	for (;;) {
+		/* Higher addresses first, if there is something for us */
+		gap_start = vma->vm_prev ? vm_end_gap(vma->vm_prev) : 0;
+		if (gap_start <= high_limit && vma->vm_rb.rb_right) {
+			other = rb_entry(vma->vm_rb.rb_right,
+					 struct vm_area_struct, vm_rb);
+			if (other->rb_subtree_gap >= length) {
+				vma = other;
+				continue;
+			}
+		}
+
+check_current:
+		gap_end = vm_start_gap(vma);
+		if (gap_end < low_limit)
+			return -ENOMEM;
+		if (gap_start <= high_limit && gap_end > gap_start &&
+		    gap_end - gap_start >= length)
+			goto found;
+
+		if (vma->vm_rb.rb_left) {
+			other = rb_entry(vma->vm_rb.rb_left,
+					 struct vm_area_struct, vm_rb);
+			if (other->rb_subtree_gap >= length) {
+				vma = other;
+				continue;
+			}
+		}
+
+		/* Back up to the next one that wasn't looked at */
+		for (;;) {
+			struct rb_node *prev = &vma->vm_rb;
+
+			if (!rb_parent(prev))
+				return -ENOMEM;
+			vma = rb_entry(rb_parent(prev),
+				       struct vm_area_struct, vm_rb);
+			if (prev == vma->vm_rb.rb_right) {
+				gap_start = vma->vm_prev ?
+					vm_end_gap(vma->vm_prev) : 0;
+				goto check_current;
+			}
+		}
+	}
+
+found:
+	if (gap_end > info->high_limit)
+		gap_end = info->high_limit;
+
+found_highest:
+	gap_end -= info->length;
+	gap_end -= (gap_end - info->align_offset) & info->align_mask;
+
+	VM_BUG_ON(gap_end < info->low_limit);
+	VM_BUG_ON(gap_end < gap_start);
+	return gap_end;
+}
+
 void arch_unmap_area_topdown(struct mm_struct *mm, unsigned long addr)
 {
 	/*
@@ -1974,8 +2179,15 @@ int expand_downwards(struct vm_area_struct *vma,
 		if (grow <= vma->vm_pgoff) {
 			error = acct_stack_growth(vma, size, grow);
 			if (!error) {
+				/*
+				 * mmap_sem is only held for reading here, and
+				 * another stack can grow at the same time.
+				 */
+				spin_lock(&vma->vm_mm->page_table_lock);
 				vma->vm_start = address;
 				vma->vm_pgoff -= grow;
+				vma_gap_update(vma);
+				spin_unlock(&vma->vm_mm->page_table_lock);
 				perf_event_mmap(vma);
 			}
 		}
@@ -2142,14 +2354,18 @@ detach_vmas_to_be_unmapped(struct mm_struct *mm, struct vm_area_struct *vma,
 	insertion_point = (prev ? &prev->vm_next : &mm->mmap);
 	vma->vm_prev = NULL;
 	do {
-		rb_erase(&vma->vm_rb, &mm->mm_rb);
+		vma_rb_erase(vma, &mm->mm_rb);
 		mm->map_count--;
 		tail_vma = vma;
 		vma = vma->vm_next;
 	} while (vma && vma->vm_start < end);
 	*insertion_point = vma;
-	if (vma)
+	if (vma) {
 		vma->vm_prev = prev;
+		vma_gap_update(vma);
+	} else {
+		mm->highest_vm_end = prev ? vm_end_gap(prev) : 0;
+	}
 	tail_vma->vm_next = NULL;
 	if (mm->unmap_area == arch_unmap_area)
 		addr = prev ? prev->vm_end : mm->mmap_base;

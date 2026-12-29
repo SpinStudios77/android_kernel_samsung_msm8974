@@ -162,34 +162,6 @@ full_search:
 	}
 }
 
-/**
- * find_vma_downwards() - find_vma() for an address a little below an area
- * @mm: memory of a process
- * @vma: area that ends above @addr
- * @addr: address
- *
- * The searches below go down through all areas of a process, which can be some
- * thousands. The next one is nearly always the neighbour, so look there before
- * walking down the whole tree again.
- *
- * Return: the lowest area that ends above @addr, like find_vma()
- */
-static struct vm_area_struct *
-find_vma_downwards(struct mm_struct *mm, struct vm_area_struct *vma,
-		   unsigned long addr)
-{
-	int i;
-
-	for (i = 0; i < 16; i++) {
-		struct vm_area_struct *prev = vma->vm_prev;
-
-		if (!prev || prev->vm_end <= addr)
-			return vma;
-		vma = prev;
-	}
-	return find_vma(mm, addr);
-}
-
 unsigned long
 arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 			const unsigned long len, const unsigned long pgoff,
@@ -198,6 +170,7 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 	struct vm_area_struct *vma;
 	struct mm_struct *mm = current->mm;
 	unsigned long addr = addr0;
+	struct vm_unmapped_area_info info;
 	int do_align = 0;
 	int aliasing = cache_is_vipt_aliasing();
 
@@ -237,67 +210,20 @@ arch_get_unmapped_area_topdown(struct file *filp, const unsigned long addr0,
 			return addr;
 	}
 
-	/* check if free_area_cache is useful for us */
-	if (len <= mm->cached_hole_size) {
-		mm->cached_hole_size = 0;
-		mm->free_area_cache = mm->mmap_base;
-	}
-
-	/* either no address requested or can't fit in requested address hole */
-	addr = mm->free_area_cache;
-	if (do_align) {
-		unsigned long base = COLOUR_ALIGN_DOWN(addr - len, pgoff);
-		addr = base + len;
-	}
-
 	/*
-	 * make sure it can fit in the remaining address space, above mmap_min_addr: an address
-	 * below it is refused by the security check in do_mmap (-EPERM) instead of falling back to
-	 * the bottom-up search, which can still use the room above mmap_base.
+	 * Stay above mmap_min_addr: an address below it is refused by the
+	 * security check in do_mmap (-EPERM), while the search from the bottom
+	 * can still use the room above mmap_base.
 	 */
-	if (addr > len && addr - len >= mmap_min_addr) {
-		vma = find_vma(mm, addr-len);
-		if (!vma || addr <= vma->vm_start)
-			/* remember the address as a hint for next time */
-			return (mm->free_area_cache = addr-len);
-	}
+	info.length = len;
+	info.low_limit = max(PAGE_SIZE, PAGE_ALIGN(mmap_min_addr));
+	info.high_limit = mm->mmap_base;
+	info.align_mask = do_align ? (PAGE_MASK & (SHMLBA - 1)) : 0;
+	info.align_offset = pgoff << PAGE_SHIFT;
+	addr = vm_unmapped_area_topdown(&info);
+	if (!(addr & ~PAGE_MASK))
+		return addr;
 
-	if (mm->mmap_base < len)
-		goto bottomup;
-
-	addr = mm->mmap_base - len;
-	if (do_align)
-		addr = COLOUR_ALIGN_DOWN(addr, pgoff);
-
-	vma = find_vma(mm, addr);
-	for (;;) {
-		unsigned long start;
-
-		/*
-		 * Lookup failure means no vma is above this address,
-		 * else if new region fits below vma->vm_start,
-		 * return with success:
-		 */
-		if (!vma || addr+len <= vma->vm_start)
-			/* remember the address as a hint for next time */
-			return (mm->free_area_cache = addr);
-
-		/* remember the largest hole we saw so far */
-		if (addr + mm->cached_hole_size < vma->vm_start)
-			mm->cached_hole_size = vma->vm_start - addr;
-
-		/* try just below the current vma->vm_start */
-		start = vma->vm_start;
-		addr = start - len;
-		if (do_align)
-			addr = COLOUR_ALIGN_DOWN(addr, pgoff);
-		/* stop above mmap_min_addr and fall back to bottom-up (see above) */
-		if (len >= start || addr < mmap_min_addr)
-			break;
-		vma = find_vma_downwards(mm, vma, addr);
-	}
-
-bottomup:
 	/*
 	 * A failed mmap() very likely causes application failure,
 	 * so fall back to the bottom-up function here. This scenario
