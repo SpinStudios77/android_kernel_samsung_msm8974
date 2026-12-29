@@ -869,6 +869,7 @@ struct inode {
 	atomic_t		i_count;
 	unsigned int		i_blkbits;
 	u64			i_version;
+	atomic64_t		i_sequence; /* see futex */
 	atomic_t		i_dio_count;
 	atomic_t		i_writecount;
 	const struct file_operations	*i_fop;	/* former ->i_op->default_file_ops */

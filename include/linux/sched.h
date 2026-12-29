@@ -79,6 +79,7 @@ struct sched_param {
 #include <linux/seccomp.h>
 #include <linux/rcupdate.h>
 #include <linux/rculist.h>
+#include <linux/plist.h>
 #include <linux/rtmutex.h>
 
 #include <linux/time.h>
@@ -1264,6 +1265,39 @@ enum perf_event_task_context {
 	perf_nr_task_contexts,
 };
 
+/*
+ * Wake-queues are lists of tasks with a pending wakeup, whose callers have
+ * already marked the task as woken internally, and can thus carry on. A common
+ * use case is being able to do the wakeups once the corresponding user lock has
+ * been released.
+ *
+ * We hold reference to each task in the list across the wakeup, thus
+ * guaranteeing that the memory is still valid by the time the actual wakeups
+ * are performed in wake_up_q().
+ *
+ * One per task suffices, because there's never a need for a task to be in two
+ * wake queues simultaneously; it is forbidden to abandon a task in a wake
+ * queue (a call to wake_up_q() _must_ follow), so if a task is already in a
+ * wake queue, the wakeup will happen soon and the second waker can just skip
+ * it.
+ */
+struct wake_q_node {
+	struct wake_q_node *next;
+};
+
+struct wake_q_head {
+	struct wake_q_node *first;
+	struct wake_q_node **lastp;
+};
+
+#define WAKE_Q_TAIL ((struct wake_q_node *) 0x01)
+
+#define WAKE_Q(name)					\
+	struct wake_q_head name = { WAKE_Q_TAIL, &name.first }
+
+extern void wake_q_add(struct wake_q_head *head, struct task_struct *task);
+extern void wake_up_q(struct wake_q_head *head);
+
 struct task_struct {
 	volatile long state;	/* -1 unrunnable, 0 runnable, >0 stopped */
 	void *stack;
@@ -1475,9 +1509,12 @@ struct task_struct {
 	/* Protection of the PI data structures: */
 	raw_spinlock_t pi_lock;
 
+	struct wake_q_node wake_q;
+
 #ifdef CONFIG_RT_MUTEXES
 	/* PI waiters blocked on a rt_mutex held by this task */
-	struct plist_head pi_waiters;
+	struct rb_root pi_waiters;
+	struct rb_node *pi_waiters_leftmost;
 	/* Deadlock detection and priority inheritance handling */
 	struct rt_mutex_waiter *pi_blocked_on;
 #endif
@@ -1557,6 +1594,8 @@ struct task_struct {
 #endif
 	struct list_head pi_state_list;
 	struct futex_pi_state *pi_state_cache;
+	struct mutex futex_exit_mutex;
+	unsigned int futex_state;
 #endif
 #ifdef CONFIG_PERF_EVENTS
 	struct perf_event_context *perf_event_ctxp[perf_nr_task_contexts];
@@ -2392,7 +2431,9 @@ extern struct mm_struct *get_task_mm(struct task_struct *task);
  */
 extern struct mm_struct *mm_access(struct task_struct *task, unsigned int mode);
 /* Remove the current tasks stale references to the old mm_struct */
-extern void mm_release(struct task_struct *, struct mm_struct *);
+extern void exit_mm_release(struct task_struct *, struct mm_struct *);
+/* Remove the current tasks stale references to the old mm_struct on exec() */
+extern void exec_mm_release(struct task_struct *, struct mm_struct *);
 /* Allocate a new mm structure and copy contents from tsk->mm */
 extern struct mm_struct *dup_mm(struct task_struct *tsk);
 
