@@ -1893,6 +1893,7 @@ int mdss_mdp_ctl_start(struct mdss_mdp_ctl *ctl, bool handoff)
 	 */
 	if (!handoff)
 		ctl->power_on = true;
+	mdss_mdp_need_whole_picture();
 
 	memset(&ctl->cur_perf, 0, sizeof(ctl->cur_perf));
 

@@ -601,6 +601,23 @@ static ssize_t mdss_set_rgb(struct device *dev,
 	return count;
 }
 
+/**
+ * mdss_fb_get_whole_pictures() - show how often the panel needed a whole picture
+ * @dev: display
+ * @attr: this file
+ * @buf: receives the number
+ *
+ * Each time it is different the hardware composer has to send everything once, not only
+ * what is new in the picture.
+ *
+ * Return: length of the text
+ */
+static ssize_t mdss_fb_get_whole_pictures(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mdss_mdp_whole_pictures());
+}
+
 static ssize_t mdss_fb_get_panel_info(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -714,6 +731,8 @@ static DEVICE_ATTR(idle_time, S_IRUGO | S_IWUSR | S_IWGRP,
 	mdss_fb_get_idle_time, mdss_fb_set_idle_time);
 static DEVICE_ATTR(idle_notify, S_IRUGO, mdss_fb_get_idle_notify, NULL);
 static DEVICE_ATTR(msm_fb_panel_info, S_IRUGO, mdss_fb_get_panel_info, NULL);
+static DEVICE_ATTR(msm_fb_whole_pictures, S_IRUGO, mdss_fb_get_whole_pictures,
+		   NULL);
 static DEVICE_ATTR(rgb, S_IRUGO | S_IWUSR | S_IWGRP, mdss_get_rgb, mdss_set_rgb);
 static DEVICE_ATTR(measured_fps, S_IRUGO,	mdss_fb_get_fps_info, NULL);
 
@@ -724,6 +743,7 @@ static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_idle_time.attr,
 	&dev_attr_idle_notify.attr,
 	&dev_attr_msm_fb_panel_info.attr,
+	&dev_attr_msm_fb_whole_pictures.attr,
 	&dev_attr_rgb.attr,
 	&dev_attr_measured_fps.attr,
 	NULL,

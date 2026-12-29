@@ -2271,6 +2271,75 @@ static int __init current_boot_mode(char *mode)
 __setup("androidboot.boot_recovery=", current_boot_mode);
 #endif
 
+/* The part of the panel's memory that the next picture goes to: columns and rows, first and last */
+static char window_columns[] = {0x2a, 0x00, 0x00, 0x00, 0x00};
+static char window_rows[] = {0x2b, 0x00, 0x00, 0x00, 0x00};
+static struct dsi_cmd_desc window_cmds[] = {
+	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0, sizeof(window_columns)}, window_columns},
+	{{DTYPE_DCS_LWRITE, 1, 0, 0, 0, sizeof(window_rows)}, window_rows},
+};
+
+/**
+ * samsung_panel_partial_update() - tell the panel which part of the picture comes
+ * @pdata: panel data with the region (roi) of the next picture
+ *
+ * The panel has a memory for the picture, so what isn't sent stays on the screen.
+ * Called before a picture whose region differs from that of the last one.
+ *
+ * Return: 0
+ */
+static int samsung_panel_partial_update(struct mdss_panel_data *pdata)
+{
+	struct mdss_dsi_ctrl_pdata *ctrl = container_of(pdata,
+			struct mdss_dsi_ctrl_pdata, panel_data);
+	struct mdss_panel_info *pinfo = &pdata->panel_info;
+	u32 right = pinfo->roi_x + pinfo->roi_w - 1;
+	u32 bottom = pinfo->roi_y + pinfo->roi_h - 1;
+	struct dcs_cmd_req cmdreq;
+
+	window_columns[1] = pinfo->roi_x >> 8;
+	window_columns[2] = pinfo->roi_x & 0xff;
+	window_columns[3] = right >> 8;
+	window_columns[4] = right & 0xff;
+	window_rows[1] = pinfo->roi_y >> 8;
+	window_rows[2] = pinfo->roi_y & 0xff;
+	window_rows[3] = bottom >> 8;
+	window_rows[4] = bottom & 0xff;
+
+	memset(&cmdreq, 0, sizeof(cmdreq));
+	cmdreq.cmds = window_cmds;
+	cmdreq.cmds_cnt = ARRAY_SIZE(window_cmds);
+	cmdreq.flags = CMD_REQ_COMMIT | CMD_CLK_CTRL;
+	mdss_dsi_cmdlist_put(ctrl, &cmdreq);
+	return 0;
+}
+
+/**
+ * samsung_panel_parse_partial() - read whether and how a panel takes parts of a picture
+ * @node: device tree node of the panel
+ * @ctrl: controller that it is connected to
+ */
+static void samsung_panel_parse_partial(struct device_node *node,
+					struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	struct mdss_panel_info *pinfo = &ctrl->panel_data.panel_info;
+	u32 v[6];
+
+	pinfo->partial_update_enabled = 0;
+	if (!of_property_read_bool(node, "qcom,partial-update-enabled") ||
+	    of_property_read_u32_array(node, "qcom,panel-roi-alignment", v, 6))
+		return;
+	pinfo->xstart_pix_align = v[0];
+	pinfo->width_pix_align = v[1];
+	pinfo->ystart_pix_align = v[2];
+	pinfo->height_pix_align = v[3];
+	pinfo->min_width = v[4];
+	pinfo->min_height = v[5];
+	pinfo->partial_update_enabled = 1;
+	ctrl->partial_update_fnc = samsung_panel_partial_update;
+	pr_info("%s: rows in steps of %u\n", __func__, v[2]);
+}
+
 void mdss_dsi_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl, struct dsi_cmd_desc *cmds, int cnt,int flag)
 {
 	struct dcs_cmd_req cmdreq;
@@ -4835,6 +4904,7 @@ int mdss_dsi_panel_init(struct device_node *node, struct mdss_dsi_ctrl_pdata *ct
 	rc = mdss_panel_parse_dt(node, ctrl_pdata);
 	if (rc)
 		return rc;
+	samsung_panel_parse_partial(node, ctrl_pdata);
 
 	ctrl_pdata->on = mdss_dsi_panel_on;
 	ctrl_pdata->off = mdss_dsi_panel_off;

@@ -376,6 +376,9 @@ struct mdss_pp_res_type {
 static DEFINE_MUTEX(mdss_pp_mutex);
 static struct mdss_pp_res_type *mdss_pp_res;
 
+/* How often the panel needed a whole picture, see mdss_mdp_whole_pictures() */
+static atomic_t whole_pictures = ATOMIC_INIT(0);
+
 static u32 pp_hist_read(char __iomem *v_addr,
 				struct pp_hist_col_info *hist_info);
 static int pp_histogram_setup(u32 *op, u32 block, struct mdss_mdp_mixer *mix);
@@ -1757,6 +1760,38 @@ dspp_exit:
 	return ret;
 }
 
+/**
+ * mdss_mdp_need_whole_picture() - what the panel shows can't be kept
+ *
+ * For panels that get only the changed part of a picture: called when the colors have
+ * changed or when the panel comes on with an empty memory.
+ */
+void mdss_mdp_need_whole_picture(void)
+{
+	atomic_inc(&whole_pictures);
+}
+
+/**
+ * mdss_mdp_whole_pictures() - tell the hardware composer when to send everything
+ *
+ * A color change that still waits for the next picture counts already, because that
+ * picture has to be a whole one.
+ *
+ * Return: a number that is different each time a whole picture is needed
+ */
+int mdss_mdp_whole_pictures(void)
+{
+	int n;
+
+	mutex_lock(&mdss_pp_mutex);
+	n = atomic_read(&whole_pictures);
+	/* 0 is the main display */
+	if (mdss_pp_res && mdss_pp_res->pp_disp_flags[0])
+		n++;
+	mutex_unlock(&mdss_pp_mutex);
+	return n;
+}
+
 int mdss_mdp_pp_setup(struct mdss_mdp_ctl *ctl)
 {
 	int ret = 0;
@@ -1839,6 +1874,8 @@ int mdss_mdp_pp_setup_locked(struct mdss_mdp_ctl *ctl)
 	}
 	/* clear dirty flag */
 	if (disp_num < MDSS_MAX_MIXER_DISP_NUM) {
+		if (mdss_pp_res->pp_disp_flags[disp_num])
+			mdss_mdp_need_whole_picture();
 		mdss_pp_res->pp_disp_flags[disp_num] = 0;
 		if (disp_num < mdata->nad_cfgs)
 			mdata->ad_cfgs[disp_num].reg_sts = 0;

@@ -24,6 +24,10 @@
 
 		mdss-pan-broadcast-mode=<0>;
 
+		/* Only changed rows need to be sent: whole rows, in steps of 8, at least 64 */
+		qcom,partial-update-enabled;
+		qcom,panel-roi-alignment = <1080 1080 8 8 1080 64>;
+
 		qcom,mdss-pan-res = <1080 1920>;
 		qcom,mdss-pan-size = <71 126>; /* <Width> <Height> real size of panel in mm */
 		qcom,mdss-pan-bpp = <24>;
