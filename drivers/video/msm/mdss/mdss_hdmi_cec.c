@@ -608,6 +608,7 @@ static ssize_t hdmi_wta_cec_enable_compliance(struct device *dev,
 		return -EPERM;
 	} else {
 		if (kstrtoint(buf, 10, &val)) {
+			spin_unlock_irqrestore(&cec_ctrl->lock, flags);
 			DEV_ERR("%s: kstrtoint failed.\n", __func__);
 			return -EPERM;
 		}

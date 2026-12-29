@@ -3612,6 +3612,7 @@ static int es325_slim_probe(struct slim_device *sbdev)
 		if (rc) {
 			dev_info(&sbdev->dev, "=[ES325]=%s(): Error, parsing slim interface\n", __func__);
 			devm_kfree(&sbdev->dev, pdata);
+			mutex_unlock(&es325_priv.wakeup_mutex);
 			rc = -EINVAL;
 			return rc;
 		}
@@ -3719,6 +3720,7 @@ wakeup_gpio_request_error:
 reset_gpio_direction_error:
 	gpio_free(pdata->reset_gpio);
 reset_gpio_request_error:
+	mutex_unlock(&es325_priv.wakeup_mutex);
 pdata_error:
 	dev_dbg(&sbdev->dev, "-[ES325]=%s() rc = %d\n", __func__, rc);
 	return rc;
@@ -3946,12 +3948,15 @@ static int es325_slim_device_up(struct slim_device *sbdev)
 							filename, &sbdev->dev);
 	if (rc) {
 		dev_err(&sbdev->dev, "=[ES325]=%s(): request_firmware(%s) failed %d\n", __func__, filename, rc);
+		mutex_unlock(&es325_priv.wakeup_mutex);
 		return -1;
 	}
 	dev_info(&sbdev->dev, "=[ES325]=%s: priv=%p\n", __func__, es325);
 
-	if (strcmp(sbdev->name, "es325-ifd") == 0)
+	if (strcmp(sbdev->name, "es325-ifd") == 0) {
+		mutex_unlock(&es325_priv.wakeup_mutex);
 		return 0;
+	}
 
 	/* device need time to finish send REPORT_PRESENT messages */
 	msleep(50);		

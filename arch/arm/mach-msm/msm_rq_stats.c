@@ -312,11 +312,11 @@ static ssize_t store_bricked_hotplug_enable(struct kobject *kobj,
 	unsigned int val;
 	unsigned long flags = 0;
 
-	spin_lock_irqsave(&rq_lock, flags);
 	ret = sscanf(buf, "%u", &val);
-	if (ret != 1 || val < 0 || val > 1)
+	if (ret != 1 || val > 1)
 		return -EINVAL;
 
+	spin_lock_irqsave(&rq_lock, flags);
 	rq_info.bricked_hotplug_enabled = val;
 
 	spin_unlock_irqrestore(&rq_lock, flags);

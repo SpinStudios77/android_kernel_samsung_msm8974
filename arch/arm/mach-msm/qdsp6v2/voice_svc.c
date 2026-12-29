@@ -126,6 +126,8 @@ static int32_t qdsp_apr_callback(struct apr_client_data *data, void *priv)
 			GFP_ATOMIC);
 		if (response_list == NULL) {
 			pr_err("%s: kmalloc failed\n", __func__);
+			spin_unlock_irqrestore(&prtd->response_lock,
+					       spin_flags);
 			spin_unlock(&voicesvc_lock);
 			return -ENOMEM;
 		}

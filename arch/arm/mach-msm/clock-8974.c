@@ -5240,6 +5240,7 @@ static int measure_clk_set_parent(struct clk *c, struct clk *parent)
 		break;
 
 	default:
+		spin_unlock_irqrestore(&local_clock_reg_lock, flags);
 		return -EINVAL;
 	}
 

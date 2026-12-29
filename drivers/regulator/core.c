@@ -2918,8 +2918,10 @@ static ssize_t reg_debug_volt_set(struct file *file, const char __user *buf,
 	if (count < MAX_DEBUG_BUF_LEN) {
 		mutex_lock(&debug_buf_mutex);
 
-		if (copy_from_user(debug_buf, (void __user *) buf, count))
+		if (copy_from_user(debug_buf, (void __user *) buf, count)) {
+			mutex_unlock(&debug_buf_mutex);
 			return -EFAULT;
+		}
 
 		debug_buf[count] = '\0';
 		filled = sscanf(debug_buf, "%d %d", &min, &max);

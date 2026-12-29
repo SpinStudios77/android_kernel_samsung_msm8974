@@ -903,7 +903,7 @@ u32 send_adm_apr(void *buf, u32 opcode)
 		if (data_size > rtac_cal[ADM_RTAC_CAL].map_data.map_size) {
 			pr_err("%s: Invalid data size = %d\n",
 				__func__, data_size);
-			goto done;
+			goto err;
 		}
 		payload_size = 4 * sizeof(u32);
 
@@ -921,7 +921,7 @@ u32 send_adm_apr(void *buf, u32 opcode)
 		if (payload_size > MAX_PAYLOAD_SIZE) {
 			pr_err("%s: Invalid payload size = %d\n",
 				__func__, payload_size);
-			goto done;
+			goto err;
 		}
 
 		/* Copy buffer to in-band payload */
@@ -1115,7 +1115,7 @@ u32 send_rtac_asm_apr(void *buf, u32 opcode)
 		if (data_size > rtac_cal[ASM_RTAC_CAL].map_data.map_size) {
 			pr_err("%s: Invalid data size = %d\n",
 				__func__, data_size);
-			goto done;
+			goto err;
 		}
 		payload_size = 4 * sizeof(u32);
 
@@ -1134,7 +1134,7 @@ u32 send_rtac_asm_apr(void *buf, u32 opcode)
 		if (payload_size > MAX_PAYLOAD_SIZE) {
 			pr_err("%s: Invalid payload size = %d\n",
 				__func__, payload_size);
-			goto done;
+			goto err;
 		}
 
 		/* Copy buffer to in-band payload */
@@ -1330,7 +1330,7 @@ u32 send_voice_apr(u32 mode, void *buf, u32 opcode)
 		if (data_size > rtac_cal[VOICE_RTAC_CAL].map_data.map_size) {
 			pr_err("%s: Invalid data size = %d\n",
 				__func__, data_size);
-			goto done;
+			goto err;
 		}
 		payload_size = 4 * sizeof(u32);
 
@@ -1348,7 +1348,7 @@ u32 send_voice_apr(u32 mode, void *buf, u32 opcode)
 		if (payload_size > MAX_PAYLOAD_SIZE) {
 			pr_err("%s: Invalid payload size = %d\n",
 					__func__, payload_size);
-			goto done;
+			goto err;
 		}
 
 		/* Copy buffer to in-band payload */

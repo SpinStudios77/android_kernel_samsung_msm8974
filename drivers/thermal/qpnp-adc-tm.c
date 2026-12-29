@@ -1551,7 +1551,7 @@ static int qpnp_adc_tm_read_status(struct qpnp_adc_tm_chip *chip)
 		rc = qpnp_adc_tm_enable_if_channel_meas(chip);
 		if (rc < 0) {
 			pr_err("re-enabling measurement failed\n");
-			return rc;
+			goto fail;
 		}
 	} else
 		pr_debug("No threshold status enable %d for high/low??\n",
