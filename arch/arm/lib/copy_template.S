@@ -66,6 +66,18 @@
  *	than one 32bit instruction in Thumb-2)
  */
 
+/*
+ * Copies of 384 bytes and more also fetch the source this much further ahead.
+ * 124 bytes were right when the memory answered within a few loops; today's
+ * takes 100 ns and more, but answers many requests at the same time.
+ */
+#if __LINUX_ARM_ARCH__ >= 7
+#define PLD_FAR(code...)	PLD(code)
+#else
+#define PLD_FAR(code...)
+#endif
+#define FAR			256
+
 
 		enter	r4, lr
 
@@ -95,6 +107,19 @@
 	PLD(	blt	4f			)
 	PLD(	pld	[r1, #60]		)
 	PLD(	pld	[r1, #92]		)
+
+	PLD_FAR(	subs	r2, r2, #FAR		)
+	PLD_FAR(	blt	23f			)
+	PLD_FAR(	pld	[r1, #128]		)
+	PLD_FAR(	pld	[r1, #192]		)
+	PLD_FAR(	pld	[r1, #256]		)
+	PLD_FAR(	pld	[r1, #320]		)
+22:	PLD_FAR(	pld	[r1, #124 + FAR]	)
+	PLD_FAR(	ldr8w	r1, r3, r4, r5, r6, r7, r8, ip, lr, abort=20f	)
+	PLD_FAR(	subs	r2, r2, #32		)
+	PLD_FAR(	str8w	r0, r3, r4, r5, r6, r7, r8, ip, lr, abort=20f	)
+	PLD_FAR(	bge	22b			)
+23:	PLD_FAR(	add	r2, r2, #FAR		)
 
 3:	PLD(	pld	[r1, #124]		)
 4:		ldr8w	r1, r3, r4, r5, r6, r7, r8, ip, lr, abort=20f
@@ -175,6 +200,30 @@
 		bgt	18f
 
 
+		@ copies 32 bytes and counts them; the flags stay for the caller
+		.macro	copy_32_shifted pull push
+		ldr4w	r1, r4, r5, r6, r7, abort=19f
+		mov	r3, lr, pull #\pull
+		subs	r2, r2, #32
+		ldr4w	r1, r8, r9, ip, lr, abort=19f
+		orr	r3, r3, r4, push #\push
+		mov	r4, r4, pull #\pull
+		orr	r4, r4, r5, push #\push
+		mov	r5, r5, pull #\pull
+		orr	r5, r5, r6, push #\push
+		mov	r6, r6, pull #\pull
+		orr	r6, r6, r7, push #\push
+		mov	r7, r7, pull #\pull
+		orr	r7, r7, r8, push #\push
+		mov	r8, r8, pull #\pull
+		orr	r8, r8, r9, push #\push
+		mov	r9, r9, pull #\pull
+		orr	r9, r9, ip, push #\push
+		mov	ip, ip, pull #\pull
+		orr	ip, ip, lr, push #\push
+		str8w	r0, r3, r4, r5, r6, r7, r8, r9, ip, , abort=19f
+		.endm
+
 		.macro	forward_copy_shift pull push
 
 		subs	r2, r2, #28
@@ -195,27 +244,19 @@
 	PLD(	pld	[r1, #60]		)
 	PLD(	pld	[r1, #92]		)
 
+	PLD_FAR(	subs	r2, r2, #FAR		)
+	PLD_FAR(	blt	25f			)
+	PLD_FAR(	pld	[r1, #128]		)
+	PLD_FAR(	pld	[r1, #192]		)
+	PLD_FAR(	pld	[r1, #256]		)
+	PLD_FAR(	pld	[r1, #320]		)
+24:	PLD_FAR(	pld	[r1, #124 + FAR]	)
+	PLD_FAR(	copy_32_shifted \pull, \push	)
+	PLD_FAR(	bge	24b			)
+25:	PLD_FAR(	add	r2, r2, #FAR		)
+
 12:	PLD(	pld	[r1, #124]		)
-13:		ldr4w	r1, r4, r5, r6, r7, abort=19f
-		mov	r3, lr, pull #\pull
-		subs	r2, r2, #32
-		ldr4w	r1, r8, r9, ip, lr, abort=19f
-		orr	r3, r3, r4, push #\push
-		mov	r4, r4, pull #\pull
-		orr	r4, r4, r5, push #\push
-		mov	r5, r5, pull #\pull
-		orr	r5, r5, r6, push #\push
-		mov	r6, r6, pull #\pull
-		orr	r6, r6, r7, push #\push
-		mov	r7, r7, pull #\pull
-		orr	r7, r7, r8, push #\push
-		mov	r8, r8, pull #\pull
-		orr	r8, r8, r9, push #\push
-		mov	r9, r9, pull #\pull
-		orr	r9, r9, ip, push #\push
-		mov	ip, ip, pull #\pull
-		orr	ip, ip, lr, push #\push
-		str8w	r0, r3, r4, r5, r6, r7, r8, r9, ip, , abort=19f
+13:		copy_32_shifted \pull, \push
 		bge	12b
 	PLD(	cmn	r2, #96			)
 	PLD(	bge	13b			)
