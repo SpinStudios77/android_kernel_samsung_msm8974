@@ -11,6 +11,7 @@
 #define _ASMARM_PGTABLE_H
 
 #include <linux/const.h>
+#include <asm/barrier.h>
 #include <asm/proc-fns.h>
 
 #ifndef CONFIG_MMU
@@ -251,6 +252,16 @@ static inline void set_pte_at(struct mm_struct *mm, unsigned long addr,
 		ext |= PTE_EXT_NG;
 	}
 	set_pte_ext(ptep, pteval, ext);
+
+	/*
+	 * A user space access that comes before the new entry is seen just
+	 * faults again. The kernel's own must not fault, and nothing that
+	 * follows is sure to wait for the write: kmap() only gives a lock back.
+	 */
+	if (addr >= TASK_SIZE && pte_present(pteval)) {
+		dsb();
+		isb();
+	}
 }
 
 #ifdef CONFIG_TIMA_RKP_L2_GROUP
