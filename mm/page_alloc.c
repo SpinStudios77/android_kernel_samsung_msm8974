@@ -5770,6 +5770,28 @@ static inline int pfn_to_bitidx(struct zone *zone, unsigned long pfn)
 #endif /* CONFIG_SPARSEMEM */
 }
 
+/*
+ * pageblock_flags_word() - Find the notes about the block of a page
+ * @page: a page of the block
+ * @shift: receives the place of the block's first bit in the word
+ *
+ * The NR_PAGEBLOCK_BITS bits of a block are always in one word, as their number
+ * is a power of two.
+ *
+ * Return: the word
+ */
+static inline unsigned long *pageblock_flags_word(struct page *page,
+						  unsigned int *shift)
+{
+	struct zone *zone = page_zone(page);
+	unsigned long pfn = page_to_pfn(page);
+	unsigned long bitidx = pfn_to_bitidx(zone, pfn);
+
+	BUILD_BUG_ON(NR_PAGEBLOCK_BITS & (NR_PAGEBLOCK_BITS - 1));
+	*shift = bitidx % BITS_PER_LONG;
+	return get_pageblock_bitmap(zone, pfn) + BIT_WORD(bitidx);
+}
+
 /**
  * get_pageblock_flags_group - Return the requested group of flags for the pageblock_nr_pages block of pages
  * @page: The page within the block of interest
@@ -5780,22 +5802,11 @@ static inline int pfn_to_bitidx(struct zone *zone, unsigned long pfn)
 unsigned long get_pageblock_flags_group(struct page *page,
 					int start_bitidx, int end_bitidx)
 {
-	struct zone *zone;
-	unsigned long *bitmap;
-	unsigned long pfn, bitidx;
-	unsigned long flags = 0;
-	unsigned long value = 1;
+	unsigned int shift;
+	unsigned long word = ACCESS_ONCE(*pageblock_flags_word(page, &shift));
 
-	zone = page_zone(page);
-	pfn = page_to_pfn(page);
-	bitmap = get_pageblock_bitmap(zone, pfn);
-	bitidx = pfn_to_bitidx(zone, pfn);
-
-	for (; start_bitidx <= end_bitidx; start_bitidx++, value <<= 1)
-		if (test_bit(bitidx + start_bitidx, bitmap))
-			flags |= value;
-
-	return flags;
+	return (word >> (shift + start_bitidx)) &
+		((1UL << (end_bitidx - start_bitidx + 1)) - 1);
 }
 
 /**
@@ -5804,27 +5815,30 @@ unsigned long get_pageblock_flags_group(struct page *page,
  * @start_bitidx: The first bit of interest
  * @end_bitidx: The last bit of interest
  * @flags: The flags to set
+ *
+ * Compaction does this without the zone's lock, so another CPU can change the
+ * notes about other blocks in the same word meanwhile.
  */
 void set_pageblock_flags_group(struct page *page, unsigned long flags,
 					int start_bitidx, int end_bitidx)
 {
-	struct zone *zone;
-	unsigned long *bitmap;
-	unsigned long pfn, bitidx;
-	unsigned long value = 1;
+	struct zone *zone = page_zone(page);
+	unsigned long pfn = page_to_pfn(page);
+	unsigned long mask, old, new, *word;
+	unsigned int shift;
 
-	zone = page_zone(page);
-	pfn = page_to_pfn(page);
-	bitmap = get_pageblock_bitmap(zone, pfn);
-	bitidx = pfn_to_bitidx(zone, pfn);
 	VM_BUG_ON(pfn < zone->zone_start_pfn);
 	VM_BUG_ON(pfn >= zone->zone_start_pfn + zone->spanned_pages);
 
-	for (; start_bitidx <= end_bitidx; start_bitidx++, value <<= 1)
-		if (flags & value)
-			__set_bit(bitidx + start_bitidx, bitmap);
-		else
-			__clear_bit(bitidx + start_bitidx, bitmap);
+	word = pageblock_flags_word(page, &shift);
+	shift += start_bitidx;
+	mask = (1UL << (end_bitidx - start_bitidx + 1)) - 1;
+	flags = (flags & mask) << shift;
+	mask <<= shift;
+	do {
+		old = ACCESS_ONCE(*word);
+		new = (old & ~mask) | flags;
+	} while (cmpxchg(word, old, new) != old);
 }
 
 /*

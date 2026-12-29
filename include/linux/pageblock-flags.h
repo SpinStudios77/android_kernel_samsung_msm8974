@@ -30,9 +30,11 @@ enum pageblock_bits {
 	PB_migrate,
 	PB_migrate_end = PB_migrate + 3 - 1,
 			/* 3 bits required for migrate types */
-#ifdef CONFIG_COMPACTION
 	PB_migrate_skip,/* If set the block is skipped by compaction */
-#endif /* CONFIG_COMPACTION */
+	/*
+	 * All bits of a block have to be in one word: their number stays a
+	 * power of two. See pageblock_flags_word().
+	 */
 	NR_PAGEBLOCK_BITS
 };
 
