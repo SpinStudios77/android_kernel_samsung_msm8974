@@ -60,4 +60,24 @@ static inline unsigned long get_tpuser(void)
 	return reg;
 }
 #endif
+#ifndef __ASSEMBLY__
+#include <asm/thread_info.h>
+
+/**
+ * flush_tls() - Forget the thread pointers of the old program in exec()
+ *
+ * Both registers can be read by programs, and the C library sets only one.
+ * Can be interrupted: whoever switches back to this task loads the register
+ * from tp_value again.
+ */
+static inline void flush_tls(void)
+{
+	current_thread_info()->tp_value[0] = 0;
+	barrier();
+	if (has_tls_reg && !tls_emu) {
+		asm("mcr p15, 0, %0, c13, c0, 3" : : "r" (0));
+		asm("mcr p15, 0, %0, c13, c0, 2" : : "r" (0));
+	}
+}
+#endif
 #endif	/* __ASMARM_TLS_H */
