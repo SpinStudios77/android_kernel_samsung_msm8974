@@ -1926,9 +1926,35 @@ void mmc_set_driver_type(struct mmc_host *host, unsigned int drv_type)
  * If a host does all the power sequencing itself, ignore the
  * initial MMC_POWER_UP stage.
  */
+/* Time an SD card needs without power until it has really been switched off */
+#define MMC_SD_DISCHARGE_MS	50
+
+/**
+ * mmc_wait_for_discharge() - Give an SD card the time to lose its power
+ * @host: host that is about to be powered up
+ *
+ * A card that gets its power back too early hasn't been reset and may not
+ * answer. That happens when the phone wakes up right after it fell asleep.
+ * Usually it has slept much longer and nothing has to be done. This used to
+ * be a busy wait of 50 ms each time the phone fell asleep.
+ */
+static void mmc_wait_for_discharge(struct mmc_host *host)
+{
+	s64 off;
+
+	if (!host->card || !mmc_card_sd(host->card))
+		return;
+
+	off = ktime_to_ms(ktime_sub(ktime_get_boottime(), host->power_off_time));
+	if (off >= 0 && off < MMC_SD_DISCHARGE_MS)
+		msleep(MMC_SD_DISCHARGE_MS - off);
+}
+
 void mmc_power_up(struct mmc_host *host)
 {
 	int bit;
+
+	mmc_wait_for_discharge(host);
 
 	mmc_host_clk_hold(host);
 
@@ -1991,6 +2017,7 @@ void mmc_power_off(struct mmc_host *host)
 	host->ios.bus_width = MMC_BUS_WIDTH_1;
 	host->ios.timing = MMC_TIMING_LEGACY;
 	mmc_set_ios(host);
+	host->power_off_time = ktime_get_boottime();
 
 	/*
 	 * Some configurations, such as the 802.11 SDIO card in the OLPC
@@ -3653,9 +3680,6 @@ int mmc_suspend_host(struct mmc_host *host)
 
 	if (!err && !mmc_card_keep_power(host))
 		mmc_power_off(host);
-
-	 if (host->card && host->card->type == MMC_TYPE_SD)
-		mdelay(50);
 
 	return err;
 stop_bkops_err:

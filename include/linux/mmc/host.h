@@ -432,6 +432,7 @@ struct mmc_host {
 		enum mmc_load	state;
 	} clk_scaling;
 	enum dev_state dev_status;
+	ktime_t			power_off_time;	/* boot time of the last mmc_power_off() */
 	unsigned long		private[0] ____cacheline_aligned;
 };
 
