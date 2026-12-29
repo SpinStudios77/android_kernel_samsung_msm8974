@@ -325,7 +325,8 @@ void deactivate_locked_super(struct super_block *s)
 	struct file_system_type *fs = s->s_type;
 	if (atomic_dec_and_test(&s->s_active)) {
 		cleancache_invalidate_fs(s);
-		unregister_shrinker(&s->s_shrink);
+		if (!(fs->fs_flags & FS_NO_SHRINKER))
+			unregister_shrinker(&s->s_shrink);
 		fs->kill_sb(s);
 
 		put_filesystem(fs);
@@ -530,7 +531,8 @@ retry:
 	hlist_add_head(&s->s_instances, &type->fs_supers);
 	spin_unlock(&sb_lock);
 	get_filesystem(type);
-	register_shrinker(&s->s_shrink);
+	if (!(type->fs_flags & FS_NO_SHRINKER))
+		register_shrinker(&s->s_shrink);
 	return s;
 }
 

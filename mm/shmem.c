@@ -2844,11 +2844,19 @@ static struct dentry *shmem_mount(struct file_system_type *fs_type,
 	return mount_nodev(fs_type, flags, data, shmem_fill_super);
 }
 
+/*
+ * The dentry of a file in tmpfs is what keeps the file, so it always counts as
+ * used; the one of a name that doesn't exist is dropped at once. So there is
+ * nothing to shrink. Android mounts several tmpfs for each app to hide the data
+ * of the others; with 40 apps, reclaim spent more time with asking 200 of them
+ * than with freeing pages.
+ */
 static struct file_system_type shmem_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= "tmpfs",
 	.mount		= shmem_mount,
 	.kill_sb	= kill_litter_super,
+	.fs_flags	= FS_NO_SHRINKER,
 };
 
 int __init shmem_init(void)
