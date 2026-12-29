@@ -37,6 +37,7 @@
 #define DEF_UP_TIMER_CNT	2
 #define MAX_CORES_SCREENOFF 	3
 #define DEF_PLUG_THRESHOLD 	60
+#define MAX_BOOST_MS		5000
 
 static unsigned int blu_plug_enabled = BLU_PLUG_ENABLED;
 static unsigned int up_threshold = UP_THRESHOLD;
@@ -52,7 +53,26 @@ static unsigned int plug_threshold[MAX_ONLINE] = {[0 ... MAX_ONLINE-1] = DEF_PLU
 
 static struct delayed_work dyn_work;
 static struct workqueue_struct *dyn_workq;
+
+/* All CPUs stay online until then (in jiffies), 0: no boost, see set_boost_ms() */
+static unsigned long boost_until;
+static struct work_struct boost_work;
+static bool screen_off;
 static struct notifier_block notify;
+
+/* Is a boost running? One that is over is forgotten: jiffies start near an overflow and pass it again. */
+static bool boost_active(void)
+{
+	unsigned long end = boost_until;
+
+	if (!end)
+		return false;
+	if (time_before(jiffies, end))
+		return true;
+
+	cmpxchg(&boost_until, end, 0);
+	return false;
+}
 
 /* Bring online each possible CPU up to max_online cores */
 static void __ref up_all(void)
@@ -164,6 +184,12 @@ static void load_timer(struct work_struct *work)
 	unsigned int avg_load = 0;
 	unsigned int online_cpus = num_online_cpus();
 
+	if (boost_active()) {
+		up_all();
+		up_timer = 0;
+		goto again;
+	}
+
 	if (down_timer < down_timer_cnt)
 		down_timer++;
 
@@ -194,7 +220,15 @@ static void load_timer(struct work_struct *work)
 	else if (down_timer >= down_timer_cnt || online_cpus > max_online)
 		down_one();
 
+again:
 	queue_delayed_work_on(0, dyn_workq, &dyn_work, msecs_to_jiffies(delay));
+}
+
+/* Bring all CPUs online for a boost, see set_boost_ms() */
+static void boost_cpus(struct work_struct *work)
+{
+	if (blu_plug_enabled && !screen_off && boost_active())
+		up_all();
 }
 
 #ifdef CONFIG_STATE_NOTIFIER
@@ -203,6 +237,8 @@ static void blu_plug_suspend(void)
 {
 	int cpu;
 
+	screen_off = true;
+	cancel_work_sync(&boost_work);
 	cancel_delayed_work_sync(&dyn_work);
 
 	for (cpu = num_possible_cpus() - 1; cpu > 0; cpu--) {
@@ -215,6 +251,7 @@ static void blu_plug_suspend(void)
 /* The screen is on again: bring all CPUs online and go on measuring the load. */
 static void blu_plug_resume(void)
 {
+	screen_off = false;
 	up_all();
 	queue_delayed_work_on(0, dyn_workq, &dyn_work, msecs_to_jiffies(delay));
 }
@@ -398,6 +435,47 @@ static struct kernel_param_ops up_timer_cnt_ops = {
 
 module_param_cb(up_timer_cnt, &up_timer_cnt_ops, &up_timer_cnt, 0644);
 
+/**
+ * set_boost_ms - bring all CPUs online now and keep them for a while
+ * @val: time in ms, 0 ends it early
+ * @kp: not used
+ *
+ * For Android's power service, when an app opens. The load has to be high for
+ * two samples in a row before one more CPU comes online, so the last one came
+ * after half a second at best. Meanwhile the app and the system shared two of
+ * them: its main thread waited 137 ms for a CPU in a start of 750 ms.
+ *
+ * Return: 0, or -EINVAL.
+ */
+static int set_boost_ms(const char *val, const struct kernel_param *kp)
+{
+	unsigned int ms;
+
+	if (kstrtouint(val, 10, &ms) || ms > MAX_BOOST_MS)
+		return -EINVAL;
+
+	boost_until = ms ? (jiffies + msecs_to_jiffies(ms)) | 1 : 0;
+	if (ms && blu_plug_enabled && dyn_workq && !screen_off)
+		queue_work(dyn_workq, &boost_work);
+
+	return 0;
+}
+
+static int get_boost_ms(char *buffer, const struct kernel_param *kp)
+{
+	unsigned long end = boost_until, now = jiffies;
+
+	return sprintf(buffer, "%u", end && time_before(now, end) ?
+		       jiffies_to_msecs(end - now) : 0);
+}
+
+static struct kernel_param_ops boost_ms_ops = {
+	.set = set_boost_ms,
+	.get = get_boost_ms,
+};
+
+module_param_cb(boost_ms, &boost_ms_ops, NULL, 0644);
+
 /* plug_threshold */
 module_param_array(plug_threshold, uint, NULL, 0644);
 
@@ -421,6 +499,7 @@ static int dyn_hp_init(void)
 	if (!dyn_workq)
 		return -ENOMEM;
 
+	INIT_WORK(&boost_work, boost_cpus);
 	INIT_DELAYED_WORK(&dyn_work, load_timer);
 	queue_delayed_work_on(0, dyn_workq, &dyn_work, msecs_to_jiffies(INIT_DELAY));
 
@@ -433,6 +512,7 @@ static void __ref dyn_hp_exit(void)
 {
 	int cpu;
 
+	cancel_work_sync(&boost_work);
 	cancel_delayed_work_sync(&dyn_work);
 
 #ifdef CONFIG_STATE_NOTIFIER
