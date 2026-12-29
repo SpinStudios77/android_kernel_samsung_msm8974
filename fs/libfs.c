@@ -447,8 +447,12 @@ int simple_write_end(struct file *file, struct address_space *mapping,
 	struct inode *inode = page->mapping->host;
 	loff_t last_pos = pos + copied;
 
-	/* zero the stale part of the page if we did a short copy */
-	if (copied < len) {
+	/*
+	 * Zero the stale part of the page if we did a short copy. If the page
+	 * was valid before, others may be reading it, and its old content is
+	 * right until the copy is repeated.
+	 */
+	if (copied < len && !PageUptodate(page)) {
 		unsigned from = pos & (PAGE_CACHE_SIZE - 1);
 
 		zero_user(page, from + copied, len - copied);

@@ -420,19 +420,38 @@ do {									\
 
 
 #ifdef CONFIG_MMU
-extern unsigned long __must_check __copy_from_user(void *to, const void __user *from, unsigned long n);
+extern unsigned long __must_check __arch_copy_from_user(void *to, const void __user *from, unsigned long n);
 extern unsigned long __must_check __copy_to_user(void __user *to, const void *from, unsigned long n);
 extern unsigned long __must_check __copy_to_user_std(void __user *to, const void *from, unsigned long n);
 extern unsigned long __must_check __clear_user(void __user *addr, unsigned long n);
 extern unsigned long __must_check __clear_user_std(void __user *addr, unsigned long n);
 #else
-#define __copy_from_user(to,from,n)	(memcpy(to, (void __force *)from, n), 0)
+#define __arch_copy_from_user(to,from,n)	(memcpy(to, (void __force *)from, n), 0)
 #define __copy_to_user(to,from,n)	(memcpy((void __force *)to, from, n), 0)
 #define __clear_user(addr,n)		(memset((void __force *)addr, 0, n), 0)
 #endif
 
 extern unsigned long __must_check __strncpy_from_user(char *to, const char __user *from, unsigned long count);
 extern unsigned long __must_check __strnlen_user(const char __user *s, long n);
+
+/**
+ * __copy_from_user() - Copy from a program's memory, without checking the address
+ * @to:   where to
+ * @from: address in the program
+ * @n:    how many bytes
+ *
+ * What can't be read is filled with zeros, so that nothing old is left there.
+ *
+ * Return: number of bytes that could not be copied.
+ */
+static inline unsigned long __must_check __copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	unsigned long left = __arch_copy_from_user(to, from, n);
+
+	if (unlikely(left))
+		memset(to + (n - left), 0, left);
+	return left;
+}
 
 static inline unsigned long __must_check copy_from_user(void *to, const void __user *from, unsigned long n)
 {
@@ -451,7 +470,13 @@ static inline unsigned long __must_check copy_to_user(void __user *to, const voi
 }
 
 #define __copy_to_user_inatomic __copy_to_user
-#define __copy_from_user_inatomic __copy_from_user
+/*
+ * Leaves the rest alone. write() copies right into the page cache with it and
+ * tries again if it had to stop, for example because the kernel was just moving
+ * the source to other memory. Meanwhile others can read that page: with zeros
+ * in the rest they saw data that never was in the file.
+ */
+#define __copy_from_user_inatomic __arch_copy_from_user
 
 static inline unsigned long __must_check clear_user(void __user *to, unsigned long n)
 {
