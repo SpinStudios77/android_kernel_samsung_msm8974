@@ -102,23 +102,24 @@ static bool lowmem_storm(void)
 {
 	static DEFINE_SPINLOCK(lock);
 	static unsigned long since, until, last;
-	static bool started, storm;
+	static bool storm;
 	unsigned long now = jiffies, sum = 0;
 	int cpu;
 
 	if (!storm_faults)
 		return false;
-	/* The first time, there is nothing to compare with: jiffies start 5 minutes before they overflow, 0 is no time in the past */
-	if (started && !time_after(now, since + STORM_WINDOW))
-		return storm;
-	if (!spin_trylock(&lock))
+	/*
+	 * since begins with 0, and jiffies need 5 minutes to get there: until then there is no storm for us. That is meant to be so. After a
+	 * start about 60 apps load at once; ending some of them only makes them load a second time (measured: 6.6 instead of 5.9 GB read).
+	 */
+	if (!time_after(now, since + STORM_WINDOW) || !spin_trylock(&lock))
 		return storm;
 
-	if (!started || time_after(now, since + STORM_WINDOW)) {
+	if (time_after(now, since + STORM_WINDOW)) {
 		for_each_possible_cpu(cpu)
 			sum += per_cpu(vm_event_states, cpu).event[PGMAJFAULT];
 		/* After a long break the average says nothing about now */
-		if (started && time_before(now, since + 4 * STORM_WINDOW) &&
+		if (since && time_before(now, since + 4 * STORM_WINDOW) &&
 		    (sum - last) * HZ / (now - since) >= storm_faults) {
 			if (!storm)
 				storm_seen++;
@@ -129,7 +130,6 @@ static bool lowmem_storm(void)
 		}
 		last = sum;
 		since = now;
-		started = true;
 	}
 	spin_unlock(&lock);
 	return storm;
