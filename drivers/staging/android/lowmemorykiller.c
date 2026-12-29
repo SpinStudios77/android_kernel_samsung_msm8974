@@ -102,20 +102,23 @@ static bool lowmem_storm(void)
 {
 	static DEFINE_SPINLOCK(lock);
 	static unsigned long since, until, last;
-	static bool storm;
+	static bool started, storm;
 	unsigned long now = jiffies, sum = 0;
 	int cpu;
 
 	if (!storm_faults)
 		return false;
-	if (!time_after(now, since + STORM_WINDOW) || !spin_trylock(&lock))
+	/* The first time, there is nothing to compare with: jiffies start 5 minutes before they overflow, 0 is no time in the past */
+	if (started && !time_after(now, since + STORM_WINDOW))
+		return storm;
+	if (!spin_trylock(&lock))
 		return storm;
 
-	if (time_after(now, since + STORM_WINDOW)) {
+	if (!started || time_after(now, since + STORM_WINDOW)) {
 		for_each_possible_cpu(cpu)
 			sum += per_cpu(vm_event_states, cpu).event[PGMAJFAULT];
 		/* After a long break the average says nothing about now */
-		if (since && time_before(now, since + 4 * STORM_WINDOW) &&
+		if (started && time_before(now, since + 4 * STORM_WINDOW) &&
 		    (sum - last) * HZ / (now - since) >= storm_faults) {
 			if (!storm)
 				storm_seen++;
@@ -126,6 +129,7 @@ static bool lowmem_storm(void)
 		}
 		last = sum;
 		since = now;
+		started = true;
 	}
 	spin_unlock(&lock);
 	return storm;
