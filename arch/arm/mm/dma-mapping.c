@@ -28,6 +28,7 @@
 #include <asm/memory.h>
 #include <asm/highmem.h>
 #include <asm/cacheflush.h>
+#include <asm/cachetype.h>
 #include <asm/tlbflush.h>
 #include <asm/sizes.h>
 #include <asm/mach/arch.h>
@@ -904,10 +905,22 @@ static void __dma_page_dev_to_cpu(struct page *page, unsigned long off,
 	dma_cache_maint_page(page, off, size, dir, dmac_unmap_area);
 
 	/*
-	 * Mark the D-cache clean for this page to avoid extra flushing.
+	 * The content of these pages is new. If the data cache is all there is
+	 * to care for, it is clean now; but if icache_marks_pages() the mark is
+	 * about the instruction caches, too: see __sync_icache_dcache().
 	 */
-	if (dir != DMA_TO_DEVICE && off == 0 && size >= PAGE_SIZE)
+	if (dir == DMA_TO_DEVICE)
+		return;
+	if (icache_marks_pages()) {
+		unsigned int i, n = PAGE_ALIGN((off & ~PAGE_MASK) + size) >> PAGE_SHIFT;
+
+		page += off >> PAGE_SHIFT;
+		for (i = 0; i < n; i++)
+			if (test_bit(PG_dcache_clean, &page[i].flags))
+				clear_bit(PG_dcache_clean, &page[i].flags);
+	} else if (off == 0 && size >= PAGE_SIZE) {
 		set_bit(PG_dcache_clean, &page->flags);
+	}
 }
 
 /**

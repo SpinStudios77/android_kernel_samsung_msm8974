@@ -20,6 +20,14 @@ extern unsigned int cacheid;
 #define icache_is_pipt()		cacheid_is(CACHEID_PIPT)
 
 /*
+ * Can the mark PG_dcache_clean stand for the instruction caches, too? Not if
+ * their lines belong to an address of a program (ASID tagged VIVT): there they
+ * have to be emptied when another page gets that address.
+ */
+#define icache_marks_pages()		(cache_is_vipt_nonaliasing() && \
+					 !icache_is_vivt_asid_tagged())
+
+/*
  * __LINUX_ARM_ARCH__ is the minimum supported CPU architecture
  * Mask out support which will never be present on newer CPUs.
  * - v6+ is never VIVT

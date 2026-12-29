@@ -228,6 +228,21 @@ static void __flush_dcache_aliases(struct address_space *mapping, struct page *p
 }
 
 #if __LINUX_ARM_ARCH__ >= 6
+/**
+ * __sync_icache_dcache() - Make sure that a page can be executed before it is mapped
+ * @pteval: how it will be mapped
+ *
+ * If icache_marks_pages(), PG_dcache_clean means that the data cache was
+ * written back for this content of the page AND that the instruction caches
+ * have no old lines of it. Whatever changes the content from the kernel's side
+ * clears the mark: a new page has none, see also flush_dcache_page() and
+ * __dma_page_dev_to_cpu().
+ *
+ * The instruction caches can only be emptied as a whole, on all CPUs. That was
+ * done each time a page of code was mapped, thousands of times when an app
+ * starts, though nearly all of these pages are in use by others already. Pages
+ * that programs can write to or have written to aren't trusted.
+ */
 void __sync_icache_dcache(pte_t pteval)
 {
 	unsigned long pfn;
@@ -242,6 +257,16 @@ void __sync_icache_dcache(pte_t pteval)
 		return;
 
 	page = pfn_to_page(pfn);
+	if (icache_marks_pages()) {
+		if (test_bit(PG_dcache_clean, &page->flags) &&
+		    !pte_dirty(pteval) && !pte_write(pteval))
+			return;
+		__flush_dcache_page(NULL, page);
+		__flush_icache_all();
+		/* Not before: another CPU may map the page right now. */
+		set_bit(PG_dcache_clean, &page->flags);
+		return;
+	}
 	if (cache_is_vipt_aliasing())
 		mapping = page_mapping(page);
 	else
@@ -296,7 +321,11 @@ void flush_dcache_page(struct page *page)
 			__flush_dcache_aliases(mapping, page);
 		else if (mapping)
 			__flush_icache_all();
-		set_bit(PG_dcache_clean, &page->flags);
+		/* The instruction caches weren't emptied without a mapping */
+		if (mapping || !icache_marks_pages())
+			set_bit(PG_dcache_clean, &page->flags);
+		else
+			clear_bit(PG_dcache_clean, &page->flags);
 	}
 }
 EXPORT_SYMBOL(flush_dcache_page);
