@@ -2852,8 +2852,10 @@ char *dentry_path(struct dentry *dentry, char *buf, int buflen)
 	write_seqlock(&rename_lock);
 	if (d_unlinked(dentry)) {
 		p = buf + buflen;
-		if (prepend(&p, &buflen, "//deleted", 10) != 0)
+		if (prepend(&p, &buflen, "//deleted", 10) != 0) {
+			write_sequnlock(&rename_lock);
 			goto Elong;
+		}
 		buflen++;
 	}
 	retval = __dentry_path(dentry, buf, buflen);
