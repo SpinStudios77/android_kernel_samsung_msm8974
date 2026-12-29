@@ -1815,6 +1815,31 @@ static void unqueue_me_pi(struct futex_q *q)
 	spin_unlock(q->lock_ptr);
 }
 
+/**
+ * pi_state_update_owner() - Hand the pi_state over to another task
+ * @pi_state:	the state, protected by the lock of its hash bucket
+ * @new_owner:	who owns the rt_mutex now
+ */
+static void pi_state_update_owner(struct futex_pi_state *pi_state,
+				  struct task_struct *new_owner)
+{
+	struct task_struct *old_owner = pi_state->owner;
+
+	if (old_owner != NULL) {
+		raw_spin_lock_irq(&old_owner->pi_lock);
+		WARN_ON(list_empty(&pi_state->list));
+		list_del_init(&pi_state->list);
+		raw_spin_unlock_irq(&old_owner->pi_lock);
+	}
+
+	pi_state->owner = new_owner;
+
+	raw_spin_lock_irq(&new_owner->pi_lock);
+	WARN_ON(!list_empty(&pi_state->list));
+	list_add(&pi_state->list, &new_owner->pi_state_list);
+	raw_spin_unlock_irq(&new_owner->pi_lock);
+}
+
 /*
  * Fixup the pi_state owner with the new owner.
  *
@@ -1826,7 +1851,7 @@ static int fixup_pi_state_owner(u32 __user *uaddr, struct futex_q *q,
 {
 	u32 newtid = task_pid_vnr(newowner) | FUTEX_WAITERS;
 	struct futex_pi_state *pi_state = q->pi_state;
-	struct task_struct *oldowner = pi_state->owner;
+	struct task_struct *oldowner = pi_state->owner, *owner;
 	u32 uval, uninitialized_var(curval), newval;
 	int ret;
 
@@ -1869,19 +1894,7 @@ retry:
 	 * We fixed up user space. Now we need to fix the pi_state
 	 * itself.
 	 */
-	if (pi_state->owner != NULL) {
-		raw_spin_lock_irq(&pi_state->owner->pi_lock);
-		WARN_ON(list_empty(&pi_state->list));
-		list_del_init(&pi_state->list);
-		raw_spin_unlock_irq(&pi_state->owner->pi_lock);
-	}
-
-	pi_state->owner = newowner;
-
-	raw_spin_lock_irq(&newowner->pi_lock);
-	WARN_ON(!list_empty(&pi_state->list));
-	list_add(&pi_state->list, &newowner->pi_state_list);
-	raw_spin_unlock_irq(&newowner->pi_lock);
+	pi_state_update_owner(pi_state, newowner);
 	return 0;
 
 	/*
@@ -1907,10 +1920,24 @@ handle_fault:
 	if (pi_state->owner != oldowner)
 		return 0;
 
-	if (ret)
-		return ret;
+	if (!ret)
+		goto retry;
 
-	goto retry;
+	/*
+	 * The value in user space can't be changed. At best we can make the
+	 * kernel state consistent; user space will most likely not be able to
+	 * unlock the futex any more, but it asked for that.
+	 *
+	 * The owner of the rtmutex has to be the owner of the pi_state, too, or
+	 * a waiter could stay in the list of a task that isn't concerned any
+	 * more, on a stack that is gone. If the rtmutex is just being handed
+	 * over it has no owner yet: newowner is who gets it.
+	 */
+	raw_spin_lock(&pi_state->pi_mutex.wait_lock);
+	owner = rt_mutex_owner(&pi_state->pi_mutex);
+	raw_spin_unlock(&pi_state->pi_mutex.wait_lock);
+	pi_state_update_owner(pi_state, owner ? owner : newowner);
+	return ret;
 }
 
 static long futex_wait_restart(struct restart_block *restart);
