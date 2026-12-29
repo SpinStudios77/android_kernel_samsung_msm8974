@@ -222,6 +222,10 @@ struct vm_fault {
 					 * is set (which is also implied by
 					 * VM_FAULT_ERROR).
 					 */
+	/* for ->map_pages() only */
+	pgoff_t max_pgoff;		/* map pages from pgoff up to this one */
+	pte_t *pte;			/* page table entry of pgoff */
+	pgoff_t needed;			/* the page that was accessed */
 };
 
 /*
@@ -233,6 +237,8 @@ struct vm_operations_struct {
 	void (*open)(struct vm_area_struct * area);
 	void (*close)(struct vm_area_struct * area);
 	int (*fault)(struct vm_area_struct *vma, struct vm_fault *vmf);
+	/* map what is in memory anyway, without sleeping; see do_fault_around() */
+	void (*map_pages)(struct vm_area_struct *vma, struct vm_fault *vmf);
 
 	/* notification that a previously read-only page is about to become
 	 * writable, if an error is returned it will cause a SIGBUS */
@@ -1471,6 +1477,12 @@ extern void truncate_inode_pages_range(struct address_space *,
 
 /* generic vm_area_ops exported for stackable file systems */
 extern int filemap_fault(struct vm_area_struct *, struct vm_fault *);
+extern void filemap_map_pages(struct vm_area_struct *, struct vm_fault *);
+extern void map_file_page(struct vm_area_struct *vma, unsigned long address,
+			  struct page *page, pte_t *pte);
+
+/* most pages that one fault of a file maps */
+#define FAULT_AROUND_MAX	32
 
 /* mm/page-writeback.c */
 int write_one_page(struct page *page, int wait);

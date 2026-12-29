@@ -48,6 +48,8 @@
 #include <linux/ksm.h>
 #include <linux/rmap.h>
 #include <linux/export.h>
+#include <linux/moduleparam.h>
+#include <linux/log2.h>
 #include <linux/delayacct.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -3624,6 +3626,71 @@ uncharge_out:
 	return ret;
 }
 
+/*
+ * A program that starts touches thousands of pages of its libraries. Nearly all
+ * are in memory, as others use them, but each one costs an exception. So map
+ * the neighbours along with the page that is needed: up to this number, a power
+ * of two; 1 switches it off.
+ */
+static unsigned int fault_around_pages __read_mostly = 16;
+module_param(fault_around_pages, uint, 0644);
+
+/**
+ * map_file_page() - Map a page of a file for reading
+ * @vma:     the mapping
+ * @address: where the page belongs
+ * @page:    the page; locked, and the caller's reference goes to the mapping
+ * @pte:     its page table entry, still empty; the page table is locked
+ */
+void map_file_page(struct vm_area_struct *vma, unsigned long address,
+		   struct page *page, pte_t *pte)
+{
+	flush_icache_page(vma, page);
+	inc_mm_counter_fast(vma->vm_mm, MM_FILEPAGES);
+	page_add_file_rmap(page);
+	set_pte_at(vma->vm_mm, address, pte, mk_pte(page, vma->vm_page_prot));
+	update_mmu_cache(vma, address, pte);
+}
+
+/**
+ * do_fault_around() - Map a page of a file and its neighbours, if in memory
+ * @vma:     the mapping
+ * @address: address that was accessed
+ * @pte:     its page table entry; the page table is locked
+ * @pgoff:   its place in the file
+ * @flags:   FAULT_FLAG_*
+ *
+ * Only within the block of fault_around_pages that @address is in, within the
+ * mapping and within the page table.
+ */
+static void do_fault_around(struct vm_area_struct *vma, unsigned long address,
+			    pte_t *pte, pgoff_t pgoff, unsigned int flags)
+{
+	unsigned long nr = min_t(unsigned int, ACCESS_ONCE(fault_around_pages),
+				 FAULT_AROUND_MAX);
+	unsigned long start, end;
+	struct vm_fault vmf;
+
+	if (nr < 2 || !is_power_of_2(nr))
+		return;
+
+	address &= PAGE_MASK;
+	start = max(address & ~(nr * PAGE_SIZE - 1), vma->vm_start);
+	start = max(start, address & PMD_MASK);
+	end = min((address & ~(nr * PAGE_SIZE - 1)) + (nr - 1) * PAGE_SIZE,
+		  vma->vm_end - PAGE_SIZE);
+	end = min(end, (address & PMD_MASK) + PMD_SIZE - PAGE_SIZE);
+
+	vmf.virtual_address = (void __user *)start;
+	vmf.pgoff = pgoff - ((address - start) >> PAGE_SHIFT);
+	vmf.max_pgoff = pgoff + ((end - address) >> PAGE_SHIFT);
+	vmf.needed = pgoff;
+	vmf.pte = pte - ((address - start) >> PAGE_SHIFT);
+	vmf.page = NULL;
+	vmf.flags = flags;
+	vma->vm_ops->map_pages(vma, &vmf);
+}
+
 static int do_linear_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 		unsigned long address, pte_t *page_table, pmd_t *pmd,
 		unsigned int flags, pte_t orig_pte)
@@ -3632,6 +3699,20 @@ static int do_linear_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 			- vma->vm_start) >> PAGE_SHIFT) + vma->vm_pgoff;
 
 	pte_unmap(page_table);
+
+	if (vma->vm_ops->map_pages && !(flags & FAULT_FLAG_WRITE)) {
+		spinlock_t *ptl;
+		int done;
+
+		page_table = pte_offset_map_lock(mm, pmd, address, &ptl);
+		if (likely(pte_same(*page_table, orig_pte)))
+			do_fault_around(vma, address, page_table, pgoff, flags);
+		done = !pte_same(*page_table, orig_pte);
+		pte_unmap_unlock(page_table, ptl);
+		if (done)
+			return 0;
+	}
+
 	/* The VMA was not fully populated on mmap() or missing VM_DONTEXPAND */
 	if (!vma->vm_ops->fault)
 		return VM_FAULT_SIGBUS;

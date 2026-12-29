@@ -1799,8 +1799,77 @@ page_not_uptodate:
 }
 EXPORT_SYMBOL(filemap_fault);
 
+/**
+ * filemap_map_pages() - Map pages of a file that are in memory
+ * @vma: the mapping
+ * @vmf: which pages: pgoff to max_pgoff, at virtual_address and pte
+ *
+ * Doesn't sleep: whatever is locked, not read yet or the mark to read ahead is
+ * left to filemap_fault(). Pages that nobody uses are left alone, too: they
+ * would look as if somebody had, and stay in memory instead of others.
+ */
+void filemap_map_pages(struct vm_area_struct *vma, struct vm_fault *vmf)
+{
+	unsigned long address = (unsigned long)vmf->virtual_address;
+	struct file *file = vma->vm_file;
+	struct address_space *mapping = file->f_mapping;
+	unsigned long indices[FAULT_AROUND_MAX];
+	void **slots[FAULT_AROUND_MAX];
+	unsigned int i, nr;
+	pgoff_t size;
+
+	nr = min_t(pgoff_t, vmf->max_pgoff - vmf->pgoff + 1, FAULT_AROUND_MAX);
+
+	rcu_read_lock();
+	nr = radix_tree_gang_lookup_slot(&mapping->page_tree, slots, indices,
+					 vmf->pgoff, nr);
+	for (i = 0; i < nr && indices[i] <= vmf->max_pgoff; i++) {
+		unsigned long n = indices[i] - vmf->pgoff;
+		struct page *page;
+
+		if (!pte_none(vmf->pte[n]))
+			continue;
+		page = radix_tree_deref_slot(slots[i]);
+		if (unlikely(!page || radix_tree_exception(page)))
+			continue;
+		if (!page_cache_get_speculative(page))
+			continue;
+		if (unlikely(page != *slots[i]))	/* moved meanwhile */
+			goto put;
+
+		if (!PageUptodate(page) || PageReadahead(page) ||
+		    PageHWPoison(page))
+			goto put;
+		if (indices[i] != vmf->needed &&
+		    !page_mapped(page) && !PageActive(page))
+			goto put;
+		if (!trylock_page(page))
+			goto put;
+		if (page->mapping != mapping || page->index != indices[i] ||
+		    !PageUptodate(page))
+			goto unlock;
+		size = (i_size_read(mapping->host) + PAGE_CACHE_SIZE - 1) >>
+			PAGE_CACHE_SHIFT;
+		if (page->index >= size)
+			goto unlock;
+
+		if (file->f_ra.mmap_miss > 0)
+			file->f_ra.mmap_miss--;
+		map_file_page(vma, address + n * PAGE_SIZE, page, vmf->pte + n);
+		unlock_page(page);
+		continue;
+unlock:
+		unlock_page(page);
+put:
+		page_cache_release(page);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL(filemap_map_pages);
+
 const struct vm_operations_struct generic_file_vm_ops = {
 	.fault		= filemap_fault,
+	.map_pages	= filemap_map_pages,
 };
 
 /* This is used for a general mmap of a disk file */
