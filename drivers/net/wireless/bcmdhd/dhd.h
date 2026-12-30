@@ -284,6 +284,7 @@ typedef struct dhd_pub {
 	/* Pkt filter defination */
 	char * pktfilter[100];
 	int pktfilter_count;
+	bool arp_filter_set;	/* the firmware has DHD_ARP_FILTER_NUM */
 
 	wl_country_t dhd_cspec;		/* Current Locale info */
 	char eventmask[WL_EVENTING_MASK_LEN];
@@ -696,6 +697,11 @@ extern int dhd_keep_alive_onoff(dhd_pub_t *dhd);
 #define DHD_MULTICAST6_FILTER_NUM	3
 #define DHD_MDNS_FILTER_NUM		4
 #define DHD_ARP_FILTER_NUM		5
+#define DHD_UNICAST_IP4B_FILTER_NUM	6
+#define DHD_UNICAST_IP4C_FILTER_NUM	7
+#define DHD_UNICAST_REST_FILTER_NUM	8
+#define DHD_UNICAST_ARP_FILTER_NUM	9
+#define DHD_FILTER_COUNT		10
 extern int 	dhd_os_enable_packet_filter(dhd_pub_t *dhdp, int val);
 extern void dhd_enable_packet_filter(int value, dhd_pub_t *dhd);
 extern int net_os_enable_packet_filter(struct net_device *dev, int val);

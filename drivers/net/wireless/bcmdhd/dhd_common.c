@@ -1577,7 +1577,13 @@ fail:
 		MFREE(dhd->osh, arg_org, strlen(arg) + 1);
 }
 
-void
+/*
+ * Gives the firmware one packet filter.
+ * @param dhd the driver
+ * @param arg the filter as text: number, negate, type, offset, mask, value; NULL for none
+ * @return 0, or the firmware's or the driver's error
+ */
+int
 dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg)
 {
 	const char 			*str;
@@ -1585,7 +1591,7 @@ dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg)
 	wl_pkt_filter_t		*pkt_filterp;
 	int					buf_len;
 	int					str_len;
-	int 				rc;
+	int 				rc = BCME_ERROR;
 	uint32				mask_size;
 	uint32				pattern_size;
 	char				*argv[8], * buf = 0;
@@ -1594,7 +1600,7 @@ dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg)
 #define BUF_SIZE		2048
 
 	if (!arg)
-		return;
+		return 0;
 
 	if (!(arg_save = MALLOC(dhd->osh, strlen(arg) + 1))) {
 		DHD_ERROR(("%s: kmalloc failed\n", __FUNCTION__));
@@ -1700,7 +1706,7 @@ dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg)
 	rc = rc >= 0 ? 0 : rc;
 
 	if (rc)
-		DHD_TRACE(("%s: failed to add pktfilter %s, retcode = %d\n",
+		DHD_ERROR(("%s: failed to add pktfilter %s, retcode = %d\n",
 		__FUNCTION__, arg, rc));
 	else
 		DHD_TRACE(("%s: successfully added pktfilter %s\n",
@@ -1712,6 +1718,8 @@ fail:
 
 	if (buf)
 		MFREE(dhd->osh, buf, BUF_SIZE);
+
+	return rc;
 }
 
 void dhd_pktfilter_offload_delete(dhd_pub_t *dhd, int id)

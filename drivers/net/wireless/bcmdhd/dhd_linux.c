@@ -249,7 +249,7 @@ print_tainted()
 extern int dhd_get_suspend_bcn_li_dtim(dhd_pub_t *dhd);
 
 #ifdef PKT_FILTER_SUPPORT
-extern void dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg);
+extern int dhd_pktfilter_offload_set(dhd_pub_t * dhd, char *arg);
 extern void dhd_pktfilter_offload_enable(dhd_pub_t * dhd, char *arg, int enable, int master_mode);
 extern void dhd_pktfilter_offload_delete(dhd_pub_t *dhd, int id);
 #endif
@@ -937,11 +937,31 @@ void dhd_set_packet_filter(dhd_pub_t *dhd)
 {
 #ifdef PKT_FILTER_SUPPORT
 	int i;
+	bool failed = FALSE;
 
 	DHD_TRACE(("%s: enter\n", __FUNCTION__));
 	if (dhd_pkt_filter_enable) {
+		dhd->arp_filter_set = FALSE;
 		for (i = 0; i < dhd->pktfilter_count; i++) {
-			dhd_pktfilter_offload_set(dhd, dhd->pktfilter[i]);
+#ifndef GAN_LITE_NAT_KEEPALIVE_FILTER
+			/* There is only room for 8: this one comes when it is turned on */
+			if (i == DHD_ARP_FILTER_NUM)
+				continue;
+#endif /* !GAN_LITE_NAT_KEEPALIVE_FILTER */
+			if (dhd_pktfilter_offload_set(dhd, dhd->pktfilter[i]) &&
+			    dhd->pktfilter[DHD_UNICAST_REST_FILTER_NUM])
+				failed = TRUE;
+		}
+		if (failed) {
+			/* The firmware doesn't take the fine rules: one for all unicast then */
+			DHD_ERROR(("%s: simple unicast filter\n", __FUNCTION__));
+			dhd_pktfilter_offload_delete(dhd, 100);
+			for (i = DHD_UNICAST_IP4B_FILTER_NUM; i <= DHD_UNICAST_ARP_FILTER_NUM; i++) {
+				dhd_pktfilter_offload_delete(dhd, 100 + i);
+				dhd->pktfilter[i] = NULL;
+			}
+			dhd->pktfilter[DHD_UNICAST_FILTER_NUM] = "100 0 0 0 0x01 0x00";
+			dhd_pktfilter_offload_set(dhd, dhd->pktfilter[DHD_UNICAST_FILTER_NUM]);
 		}
 	}
 #endif /* PKT_FILTER_SUPPORT */
@@ -967,12 +987,23 @@ void dhd_enable_packet_filter(int value, dhd_pub_t *dhd)
 	    {
 		for (i = 0; i < dhd->pktfilter_count; i++) {
 #ifndef GAN_LITE_NAT_KEEPALIVE_FILTER
-			if (value && (i == DHD_ARP_FILTER_NUM) &&
-				!_turn_on_arp_filter(dhd, dhd->op_mode)) {
-				DHD_TRACE(("Do not turn on ARP white list pkt filter:"
-					"val %d, cnt %d, op_mode 0x%x\n",
-					value, i, dhd->op_mode));
-				continue;
+			if (i == DHD_ARP_FILTER_NUM) {
+				if (value && !_turn_on_arp_filter(dhd, dhd->op_mode)) {
+					DHD_TRACE(("Do not turn on ARP white list pkt filter:"
+						"val %d, cnt %d, op_mode 0x%x\n",
+						value, i, dhd->op_mode));
+					continue;
+				}
+				if (value && !dhd->arp_filter_set)
+					dhd->arp_filter_set =
+						!dhd_pktfilter_offload_set(dhd, dhd->pktfilter[i]);
+				if (!dhd->arp_filter_set)
+					continue;
+				if (!value) {
+					dhd_pktfilter_offload_delete(dhd, 105);
+					dhd->arp_filter_set = FALSE;
+					continue;
+				}
 			}
 #endif /* !GAN_LITE_NAT_KEEPALIVE_FILTER */
 			dhd_pktfilter_offload_enable(dhd, dhd->pktfilter[i],
@@ -5528,9 +5559,30 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 
 #ifdef PKT_FILTER_SUPPORT
 	/* Setup default defintions for pktfilter , enable in suspend */
-	dhd->pktfilter_count = 6;
-	/* Setup filter to allow only unicast */
-	dhd->pktfilter[DHD_UNICAST_FILTER_NUM] = "100 0 0 0 0x01 0x00";
+	dhd->pktfilter_count = DHD_FILTER_COUNT;
+	/*
+	 * Setup filters to allow only unicast. But many routers send IPv4 multicast, like the
+	 * IGMP query every 30 seconds, to the address of each of their stations, because that is
+	 * faster than a real multicast. Each one woke the phone. A packet gets through if one of
+	 * the rules fits, so they name what may come: IPv4 for 0-127.x, for 128-191.x and for
+	 * 192-223.x (224-239.x is multicast), all types from 0x8000 on (IPv6, keys of the
+	 * connection), and ARP.
+	 */
+	dhd->pktfilter[DHD_UNICAST_FILTER_NUM] = "100 0 0 0 "
+		"0x010000000000000000000000FFFF0000000000000000000000000000000080 "
+		"0x00000000000000000000000008000000000000000000000000000000000000";
+	dhd->pktfilter[DHD_UNICAST_IP4B_FILTER_NUM] = "106 0 0 0 "
+		"0x010000000000000000000000FFFF00000000000000000000000000000000C0 "
+		"0x00000000000000000000000008000000000000000000000000000000000080";
+	dhd->pktfilter[DHD_UNICAST_IP4C_FILTER_NUM] = "107 0 0 0 "
+		"0x010000000000000000000000FFFF00000000000000000000000000000000E0 "
+		"0x000000000000000000000000080000000000000000000000000000000000C0";
+	dhd->pktfilter[DHD_UNICAST_REST_FILTER_NUM] = "108 0 0 0 "
+		"0x01000000000000000000000080 "
+		"0x00000000000000000000000080";
+	dhd->pktfilter[DHD_UNICAST_ARP_FILTER_NUM] = "109 0 0 0 "
+		"0x010000000000000000000000FFFF "
+		"0x0000000000000000000000000806";
 	dhd->pktfilter[DHD_BROADCAST_FILTER_NUM] = NULL;
 	dhd->pktfilter[DHD_MULTICAST4_FILTER_NUM] = NULL;
 	dhd->pktfilter[DHD_MULTICAST6_FILTER_NUM] = NULL;
