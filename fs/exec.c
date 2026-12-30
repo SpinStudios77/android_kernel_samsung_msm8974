@@ -222,7 +222,7 @@ static struct page *get_arg_page(struct linux_binprm *bprm, unsigned long pos,
 		 * last call to get_arg_page() we'll actually have the entire
 		 * correct size.
 		 */
-		ptr_size = (bprm->argc + bprm->envc) * sizeof(void *);
+		ptr_size = (max(bprm->argc, 1) + bprm->envc) * sizeof(void *);
 		if (ptr_size > ULONG_MAX - size)
 			goto fail;
 		size += ptr_size;
@@ -1578,6 +1578,9 @@ static int do_execve_common(const char *filename,
 	bprm->argc = count(argv, MAX_ARG_STRINGS);
 	if ((retval = bprm->argc) < 0)
 		goto out;
+	if (!bprm->argc)
+		pr_warn_once("process '%s' launched '%s' with NULL argv: empty string added\n",
+			     current->comm, bprm->filename);
 
 	bprm->envc = count(envp, MAX_ARG_STRINGS);
 	if ((retval = bprm->envc) < 0)
@@ -1599,6 +1602,21 @@ static int do_execve_common(const char *filename,
 	retval = copy_strings(bprm->argc, argv, bprm);
 	if (retval < 0)
 		goto out;
+
+	/*
+	 * When argv is empty, add an empty string ("") as argv[0] to
+	 * ensure confused userspace programs that start processing
+	 * from argv[1] won't end up walking envp. See also
+	 * get_arg_page().
+	 */
+	if (bprm->argc == 0) {
+		const char *empty[] = { "", NULL };
+
+		retval = copy_strings_kernel(1, empty, bprm);
+		if (retval < 0)
+			goto out;
+		bprm->argc = 1;
+	}
 
 	retval = search_binary_handler(bprm,regs);
 	if (retval < 0)
