@@ -90,6 +90,7 @@ static struct page *ion_page_pool_remove(struct ion_page_pool *pool, bool high)
 	}
 
 	list_del(&page->lru);
+	pool->unused = min(pool->unused, pool->high_count + pool->low_count);
 	return page;
 }
 
@@ -165,6 +166,38 @@ int ion_page_pool_shrink(struct ion_page_pool *pool, gfp_t gfp_mask,
 	return nr_freed;
 }
 
+int ion_page_pool_relax(struct ion_page_pool *pool, int keep)
+{
+	int surplus, left, freed;
+
+	mutex_lock(&pool->mutex);
+	surplus = pool->unused - keep;
+	mutex_unlock(&pool->mutex);
+
+	for (freed = 0; freed < surplus; freed++) {
+		struct page *page = NULL;
+
+		mutex_lock(&pool->mutex);
+		if (pool->high_count)
+			page = ion_page_pool_remove(pool, true);
+		else if (pool->low_count)
+			page = ion_page_pool_remove(pool, false);
+		mutex_unlock(&pool->mutex);
+		if (!page)
+			break;
+		ion_page_pool_free_pages(pool, page);
+		if (!(freed % 64))
+			cond_resched();
+	}
+
+	mutex_lock(&pool->mutex);
+	pool->unused = pool->high_count + pool->low_count;
+	left = pool->unused - keep;
+	mutex_unlock(&pool->mutex);
+
+	return max(left, 0);
+}
+
 struct ion_page_pool *ion_page_pool_create(gfp_t gfp_mask, unsigned int order)
 {
 	struct ion_page_pool *pool = kmalloc(sizeof(struct ion_page_pool),
@@ -173,6 +206,7 @@ struct ion_page_pool *ion_page_pool_create(gfp_t gfp_mask, unsigned int order)
 		return NULL;
 	pool->high_count = 0;
 	pool->low_count = 0;
+	pool->unused = 0;
 	INIT_LIST_HEAD(&pool->low_items);
 	INIT_LIST_HEAD(&pool->high_items);
 	pool->gfp_mask = gfp_mask;

@@ -25,6 +25,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include "ion_priv.h"
 #include <linux/dma-mapping.h>
 #include <trace/events/kmem.h>
@@ -51,8 +52,19 @@ static unsigned int order_to_size(int order)
 	return PAGE_SIZE << order;
 }
 
+/*
+ * A camera leaves some hundred MB in the pools. Nobody counts that as free
+ * memory, so apps in the background had to go although there was enough. What
+ * nobody has needed for this time goes back; a little stays, windows come and
+ * go all the time.
+ */
+#define POOL_IDLE	(10 * HZ)
+#define POOL_KEEP(order) ((order) ? SZ_4M >> (PAGE_SHIFT + (order)) : \
+				    SZ_16M >> PAGE_SHIFT)
+
 struct ion_system_heap {
 	struct ion_heap heap;
+	struct delayed_work relax;
 	struct ion_page_pool **uncached_pools;
 	struct ion_page_pool **cached_pools;
 };
@@ -362,6 +374,29 @@ void ion_system_heap_free(struct ion_buffer *buffer)
 				get_order(sg_dma_len(sg)));
 	sg_free_table(table);
 	kfree(table);
+	if (!(buffer->flags & ION_FLAG_FREED_FROM_SHRINKER))
+		queue_delayed_work(system_wq, &sys_heap->relax, POOL_IDLE);
+}
+
+/**
+ * ion_system_heap_relax - gives back what the pools haven't needed for a while
+ * @work:	relax of the heap; it comes again as long as there is more
+ */
+static void ion_system_heap_relax(struct work_struct *work)
+{
+	struct ion_system_heap *sys_heap = container_of(to_delayed_work(work),
+							struct ion_system_heap,
+							relax);
+	int i, left = 0;
+
+	for (i = 0; i < num_orders; i++) {
+		left += ion_page_pool_relax(sys_heap->cached_pools[i],
+					    POOL_KEEP(orders[i]));
+		left += ion_page_pool_relax(sys_heap->uncached_pools[i],
+					    POOL_KEEP(orders[i]));
+	}
+	if (left)
+		queue_delayed_work(system_wq, &sys_heap->relax, POOL_IDLE);
 }
 
 struct sg_table *ion_system_heap_map_dma(struct ion_heap *heap,
@@ -533,6 +568,7 @@ struct ion_heap *ion_system_heap_create(struct ion_platform_heap *unused)
 	if (ion_system_heap_create_pools(heap->cached_pools))
 		goto err_create_cached_pools;
 
+	INIT_DEFERRABLE_WORK(&heap->relax, ion_system_heap_relax);
 	heap->heap.shrinker.shrink = ion_system_heap_shrink;
 	heap->heap.shrinker.seeks = DEFAULT_SEEKS;
 	heap->heap.shrinker.batch = 0;
@@ -557,6 +593,7 @@ void ion_system_heap_destroy(struct ion_heap *heap)
 							struct ion_system_heap,
 							heap);
 
+	cancel_delayed_work_sync(&sys_heap->relax);
 	ion_system_heap_destroy_pools(sys_heap->uncached_pools);
 	ion_system_heap_destroy_pools(sys_heap->cached_pools);
 	kfree(sys_heap->uncached_pools);
