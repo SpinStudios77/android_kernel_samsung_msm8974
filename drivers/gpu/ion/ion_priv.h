@@ -296,6 +296,15 @@ size_t ion_heap_freelist_drain_from_shrinker(struct ion_heap *heap,
 					size_t size);
 
 /**
+ * ion_heap_free_page - gives pages back to the system, not to a pool
+ * @buffer:		the buffer they were for
+ * @page:		the first page
+ * @order:		how many, as a power of two
+ */
+void ion_heap_free_page(struct ion_buffer *buffer, struct page *page,
+			unsigned int order);
+
+/**
  * ion_heap_freelist_size - returns the size of the freelist in bytes
  * @heap:		the heap
  */

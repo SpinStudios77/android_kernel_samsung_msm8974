@@ -57,13 +57,6 @@ struct ion_system_heap {
 	struct ion_page_pool **cached_pools;
 };
 
-struct page_info {
-	struct page *page;
-	bool from_pool;
-	unsigned int order;
-	struct list_head list;
-};
-
 static struct page *alloc_buffer_page(struct ion_system_heap *heap,
 				      struct ion_buffer *buffer,
 				      unsigned long order,
@@ -113,48 +106,79 @@ static void free_buffer_page(struct ion_system_heap *heap,
 }
 
 
-static struct page_info *alloc_largest_available(struct ion_system_heap *heap,
-						 struct ion_buffer *buffer,
-						 unsigned long size,
-						 unsigned int max_order)
+/**
+ * alloc_largest_available - gets the largest piece of memory that fits
+ * @heap:	the heap
+ * @buffer:	what it is for
+ * @size:	bytes that are still missing
+ * @max_order:	no larger pieces than this
+ * @from_pool:	gets whether it comes from a pool, so it's empty and clean
+ *
+ * Returns the first page, with the order as its private value, or NULL.
+ */
+static struct page *alloc_largest_available(struct ion_system_heap *heap,
+					    struct ion_buffer *buffer,
+					    unsigned long size,
+					    unsigned int max_order,
+					    bool *from_pool)
 {
 	struct page *page;
-	struct page_info *info;
 	int i;
-	bool from_pool;
+
 	for (i = 0; i < num_orders; i++) {
 		if (size < order_to_size(orders[i]))
 			continue;
 		if (max_order < orders[i])
 			continue;
 
-		page = alloc_buffer_page(heap, buffer, orders[i], &from_pool);
+		page = alloc_buffer_page(heap, buffer, orders[i], from_pool);
 		if (!page)
 			continue;
 
-		info = kmalloc(sizeof(struct page_info), GFP_KERNEL);
-		if (info) {
-			info->page = page;
-			info->order = orders[i];
-			info->from_pool = from_pool;
-		}
-		return info;
+		set_page_private(page, orders[i]);
+		return page;
 	}
 	return NULL;
 }
-static unsigned int process_info(struct page_info *info,
+
+/**
+ * take_page - takes a piece of memory off its list
+ * @page:	its first page
+ *
+ * Returns its order.
+ */
+static unsigned int take_page(struct page *page)
+{
+	unsigned int order = page_private(page);
+
+	list_del(&page->lru);
+	set_page_private(page, 0);
+	return order;
+}
+
+/**
+ * process_page - moves a piece of memory from its list into the tables
+ * @page:	its first page
+ * @sg:		entry in the table of the buffer
+ * @sg_sync:	entry in the table of what has to be cleaned, or NULL
+ * @data:	list of the pages that have to be emptied, or NULL
+ * @i:		how many there are already
+ *
+ * Returns how many there are now.
+ */
+static unsigned int process_page(struct page *page,
 				 struct scatterlist *sg,
 				 struct scatterlist *sg_sync,
 				 struct pages_mem *data, unsigned int i)
 {
-	struct page *page = info->page;
+	unsigned int order = take_page(page);
 	unsigned int j;
 
 	if (sg_sync) {
-		sg_set_page(sg_sync, page, (1 << info->order) * PAGE_SIZE, 0);
+		sg_set_page(sg_sync, page, (1 << order) * PAGE_SIZE, 0);
 		sg_dma_address(sg_sync) = page_to_phys(page);
 	}
-	sg_set_page(sg, page, (1 << info->order) * PAGE_SIZE, 0);
+	sg_set_page(sg, page, (1 << order) * PAGE_SIZE, 0);
 	/*
 	 * This is not correct - sg_dma_address needs a dma_addr_t
 	 * that is valid for the the targeted device, but this works
@@ -162,11 +186,9 @@ static unsigned int process_info(struct page_info *info,
 	 */
 	sg_dma_address(sg) = page_to_phys(page);
 	if (data) {
-		for (j = 0; j < (1 << info->order); ++j)
+		for (j = 0; j < (1 << order); ++j)
 			data->pages[i++] = nth_page(page, j);
 	}
-	list_del(&info->list);
-	kfree(info);
 	return i;
 }
 
@@ -185,7 +207,8 @@ static int ion_system_heap_allocate(struct ion_heap *heap,
 	int ret;
 	struct list_head pages;
 	struct list_head pages_from_pool;
-	struct page_info *info, *tmp_info;
+	struct page *page, *tmp_page;
+	bool from_pool;
 	int i = 0;
 	unsigned int nents_sync = 0;
 	unsigned long size_remaining = PAGE_ALIGN(size);
@@ -198,21 +221,22 @@ static int ion_system_heap_allocate(struct ion_heap *heap,
 	INIT_LIST_HEAD(&pages);
 	INIT_LIST_HEAD(&pages_from_pool);
 	while (size_remaining > 0) {
-		info = alloc_largest_available(sys_heap, buffer, size_remaining, max_order);
-		if (!info)
+		page = alloc_largest_available(sys_heap, buffer, size_remaining,
+					       max_order, &from_pool);
+		if (!page)
 			goto err;
 
-		sz = (1 << info->order) * PAGE_SIZE;
+		max_order = page_private(page);
+		sz = (1 << max_order) * PAGE_SIZE;
 
-		if (info->from_pool) {
-			list_add_tail(&info->list, &pages_from_pool);
+		if (from_pool) {
+			list_add_tail(&page->lru, &pages_from_pool);
 		} else {
-			list_add_tail(&info->list, &pages);
+			list_add_tail(&page->lru, &pages);
 			data.size += sz;
 			++nents_sync;
 		}
 		size_remaining -= sz;
-		max_order = info->order;
 		i++;
 	}
 
@@ -252,27 +276,27 @@ static int ion_system_heap_allocate(struct ion_heap *heap,
 	 */
 	do {
 		if (!list_empty(&pages))
-			info = list_first_entry(&pages, struct page_info, list);
+			page = list_first_entry(&pages, struct page, lru);
 		else
-			info = NULL;
+			page = NULL;
 		if (!list_empty(&pages_from_pool))
-			tmp_info = list_first_entry(&pages_from_pool,
-							struct page_info, list);
+			tmp_page = list_first_entry(&pages_from_pool,
+						    struct page, lru);
 		else
-			tmp_info = NULL;
+			tmp_page = NULL;
 
-		if (info && tmp_info) {
-			if (info->order >= tmp_info->order) {
-				i = process_info(info, sg, sg_sync, &data, i);
+		if (page && tmp_page) {
+			if (page_private(page) >= page_private(tmp_page)) {
+				i = process_page(page, sg, sg_sync, &data, i);
 				sg_sync = sg_next(sg_sync);
 			} else {
-				i = process_info(tmp_info, sg, 0, 0, i);
+				i = process_page(tmp_page, sg, NULL, NULL, i);
 			}
-		} else if (info) {
-			i = process_info(info, sg, sg_sync, &data, i);
+		} else if (page) {
+			i = process_page(page, sg, sg_sync, &data, i);
 			sg_sync = sg_next(sg_sync);
-		} else if (tmp_info) {
-			i = process_info(tmp_info, sg, 0, 0, i);
+		} else if (tmp_page) {
+			i = process_page(tmp_page, sg, NULL, NULL, i);
 		} else {
 			BUG();
 		}
@@ -311,14 +335,11 @@ err1:
 err_free_data_pages:
 	ion_heap_free_pages_mem(&data);
 err:
-	list_for_each_entry_safe(info, tmp_info, &pages, list) {
-		free_buffer_page(sys_heap, buffer, info->page, info->order);
-		kfree(info);
-	}
-	list_for_each_entry_safe(info, tmp_info, &pages_from_pool, list) {
-		free_buffer_page(sys_heap, buffer, info->page, info->order);
-		kfree(info);
-	}
+	/* These still have the data of others: not into the pools. */
+	list_for_each_entry_safe(page, tmp_page, &pages, lru)
+		ion_heap_free_page(buffer, page, take_page(page));
+	list_for_each_entry_safe(page, tmp_page, &pages_from_pool, lru)
+		free_buffer_page(sys_heap, buffer, page, take_page(page));
 	return -ENOMEM;
 }
 
