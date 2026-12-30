@@ -352,7 +352,7 @@ static int show_map(struct seq_file *m, void *v, int is_pid)
 
 	if (m->count < m->size)  /* vma is copied successfully */
 		m->version = (vma != get_gate_vma(task->mm))
-			? vma->vm_start : 0;
+			? vma->vm_start : -1UL;	/* the last one */
 	return 0;
 }
 
@@ -587,7 +587,7 @@ static int show_smap(struct seq_file *m, void *v, int is_pid)
 
 	if (m->count < m->size)  /* vma is copied successfully */
 		m->version = (vma != get_gate_vma(task->mm))
-			? vma->vm_start : 0;
+			? vma->vm_start : -1UL;	/* the last one */
 	return 0;
 }
 
