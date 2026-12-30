@@ -384,7 +384,7 @@ static ssize_t set_resume_max_freq(struct kobject *kobj,
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
 			return -EINVAL;
-		if (cpu > num_possible_cpus())
+		if (cpu >= num_possible_cpus())
 			return -EINVAL;
 
 		per_cpu(limit, cpu).resume_max_freq =
@@ -448,7 +448,7 @@ static ssize_t set_suspend_max_freq(struct kobject *kobj,
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
 			return -EINVAL;
-		if (cpu > num_possible_cpus())
+		if (cpu >= num_possible_cpus())
 			return -EINVAL;
 
 		per_cpu(limit, cpu).suspend_max_freq =
@@ -512,7 +512,7 @@ static ssize_t set_suspend_min_freq(struct kobject *kobj,
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
 			return -EINVAL;
-		if (cpu > num_possible_cpus())
+		if (cpu >= num_possible_cpus())
 			return -EINVAL;
 
 		per_cpu(limit, cpu).suspend_min_freq =
@@ -576,7 +576,7 @@ static ssize_t set_scaling_governor(struct kobject *kobj,
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%s", &cpu, val) != 2)
 			return -EINVAL;
-		if (cpu > num_possible_cpus())
+		if (cpu >= num_possible_cpus())
 			return -EINVAL;
 
 		cpufreq_set_gov(val, cpu);
